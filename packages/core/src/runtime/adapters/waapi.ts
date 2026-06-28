@@ -4,6 +4,8 @@ import { swallow } from "../diagnostics";
 export function createWaapiAdapter(): RuntimeDeterministicAdapter {
   let didDiscover = false;
   let lastSeekTimeMs = 0;
+  let animateHookInstalled = false;
+  const animations = new Set<Animation>();
   const baselines = new WeakMap<
     Animation,
     {
@@ -54,18 +56,57 @@ export function createWaapiAdapter(): RuntimeDeterministicAdapter {
     return baseline;
   };
 
+  const trackAnimations = (items: Animation[], compositionTimeMs: number) => {
+    for (const animation of items) {
+      animations.add(animation);
+      ensureBaseline(animation, compositionTimeMs);
+    }
+  };
+
+  const installAnimateHook = () => {
+    if (animateHookInstalled) return;
+    animateHookInstalled = true;
+    if (typeof Element === "undefined") return;
+    const proto = Element.prototype as Element & {
+      animate?: Element["animate"];
+      __hfOriginalAnimate?: Element["animate"];
+    };
+    if (typeof proto.animate !== "function" || proto.__hfOriginalAnimate) return;
+    const original = proto.animate;
+    try {
+      Object.defineProperty(proto, "__hfOriginalAnimate", {
+        value: original,
+        configurable: true,
+      });
+      proto.animate = function (...args: Parameters<Element["animate"]>) {
+        const animation = original.apply(this, args);
+        animations.add(animation);
+        ensureBaseline(animation, lastSeekTimeMs);
+        return animation;
+      };
+    } catch {
+      // Best-effort only. Existing animations are still discovered via snapshot.
+    }
+  };
+
   return {
     name: "waapi",
     discover: () => {
       didDiscover = true;
-      for (const animation of snapshotAnimations()) {
-        ensureBaseline(animation, lastSeekTimeMs);
-      }
+      installAnimateHook();
+      trackAnimations(snapshotAnimations(), lastSeekTimeMs);
     },
     seek: (ctx) => {
       const timeMs = Math.max(0, (Number(ctx.time) || 0) * 1000);
       lastSeekTimeMs = timeMs;
-      for (const animation of snapshotAnimations()) {
+      // document.getAnimations() is surprisingly expensive in Chromium even
+      // when it returns [], and renderSeek calls this adapter once per frame.
+      // After an empty discover, skip the per-frame global scan until authored
+      // code creates a WAAPI animation via Element.animate (hooked above).
+      if (!didDiscover || animations.size > 0) {
+        trackAnimations(snapshotAnimations(), didDiscover ? timeMs : 0);
+      }
+      for (const animation of animations) {
         const baseline = didDiscover
           ? ensureBaseline(animation, timeMs)
           : ensureBaseline(animation, 0);
@@ -86,8 +127,10 @@ export function createWaapiAdapter(): RuntimeDeterministicAdapter {
       }
     },
     pause: () => {
-      if (!document.getAnimations) return;
-      for (const animation of document.getAnimations()) {
+      if (!didDiscover) {
+        trackAnimations(snapshotAnimations(), lastSeekTimeMs);
+      }
+      for (const animation of animations) {
         try {
           animation.pause();
         } catch (err) {
