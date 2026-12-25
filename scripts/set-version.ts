@@ -15,16 +15,19 @@
  */
 
 import { existsSync, readFileSync, writeFileSync } from "fs";
-import { join } from "path";
+import { join, posix } from "path";
 import { execFileSync } from "child_process";
 import { pathToFileURL } from "url";
 import { CLI_SEMVER_PATTERN } from "./cli-options.ts";
+import { RELEASE_NOTES } from "./ci/release-only-diff.mjs";
 
 const PACKAGES = [
+  "packages/share",
   "packages/parsers",
   "packages/lint",
   "packages/studio-server",
   "packages/core",
+  "packages/inspector",
   "packages/engine",
   "packages/player",
   "packages/producer",
@@ -36,10 +39,26 @@ const PACKAGES = [
   "packages/sdk",
 ];
 
-const PLUGINS = [".claude-plugin", ".codex-plugin", ".cursor-plugin"];
+const PLUGINS = [
+  ".claude-plugin/plugin.json",
+  "skills/.claude-plugin/plugin.json",
+  ".codex-plugin/plugin.json",
+  ".cursor-plugin/plugin.json",
+  "plugin.json",
+  "gemini-extension.json",
+];
 
 const ROOT = join(import.meta.dirname, "..");
 export const CHANGELOG_REVIEW_TODO = "<!-- TODO: write a 1-2 sentence release summary here. -->";
+
+/**
+ * Emitted directly under CHANGELOG_REVIEW_TODO by the draft generator. The
+ * generator cannot write the summary itself, so this carries the writing bar to
+ * whoever does. It is checked alongside the TODO so a half-finished review that
+ * drops one marker but not the other still fails the release gate.
+ */
+export const CHANGELOG_STYLE_NOTE =
+  "<!-- Style bar: keep sentences under 25 words. Use everyday words. Avoid semicolons. Say what changed for the user, then why it matters. -->";
 
 type ReleaseOptions = {
   version: string;
@@ -109,7 +128,7 @@ function updatePluginVersions(version: string) {
   // short arrays inline, but JSON.stringify expands them, which would fail the
   // pre-commit format check on the release commit this script creates.
   for (const plugin of PLUGINS) {
-    const pluginPath = join(ROOT, plugin, "plugin.json");
+    const pluginPath = join(ROOT, plugin);
     const text = readFileSync(pluginPath, "utf-8");
     const oldVersion = text.match(/"version"\s*:\s*"([^"]*)"/)?.[1] ?? "unknown";
     writeFileSync(pluginPath, text.replace(/("version"\s*:\s*)"[^"]*"/, `$1"${version}"`));
@@ -123,11 +142,17 @@ function createReleaseCommitAndTag(version: string, skipMonotonicityCheck: boole
   }
 
   const allowedPaths = releaseAllowedPaths(version);
-  assertNoUnexpectedChanges(collectChangedPaths(), allowedPaths);
+  const changedPaths = collectChangedPaths();
+  assertNoUnexpectedChanges(changedPaths, allowedPaths);
 
   // Pass git arguments as an array (execFileSync, no shell) so the interpolated
   // version and paths can never be interpreted as shell commands.
-  const pathsToAdd = allowedPaths.filter((path) => existsSync(join(ROOT, path)));
+  const pathsToAdd = [
+    ...new Set([
+      ...allowedPaths.filter((path) => existsSync(join(ROOT, path))),
+      ...changedPaths.filter((path) => RELEASE_NOTES.test(path)),
+    ]),
+  ];
   execFileSync("git", ["add", ...pathsToAdd], { cwd: ROOT, stdio: "inherit" });
   execFileSync("git", ["commit", "-m", `chore: release v${version}`], {
     cwd: ROOT,
@@ -152,12 +177,12 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-function tagReachableFromHead(tag: string): boolean {
-  // `merge-base --is-ancestor` exits 0 when v<tag> is an ancestor of HEAD, 1
+export function tagReachableFrom(tag: string, ref = "HEAD"): boolean {
+  // `merge-base --is-ancestor` exits 0 when v<tag> is an ancestor of `ref`, 1
   // otherwise. Orphan tags (abandoned release attempts on dead branches) are
   // NOT ancestors, so they return false and are ignored by the guard below.
   try {
-    execFileSync("git", ["merge-base", "--is-ancestor", `v${tag}`, "HEAD"], {
+    execFileSync("git", ["merge-base", "--is-ancestor", `v${tag}`, ref], {
       cwd: ROOT,
       stdio: "ignore",
     });
@@ -201,7 +226,7 @@ function assertTagMonotonicity(version: string) {
     .filter((t) => t && !t.includes("-"))
     .map((t) => t.replace(/^v/, ""));
 
-  const blocking = findBlockingTags(stableVersions, version, tagReachableFromHead);
+  const blocking = findBlockingTags(stableVersions, version, (tag) => tagReachableFrom(tag));
   if (blocking.length === 0) return;
 
   const existing = blocking[0];
@@ -217,7 +242,9 @@ function assertTagMonotonicity(version: string) {
   process.exit(1);
 }
 
-export function releaseRequiresChangelog(options: ReleaseOptions) {
+export function releaseRequiresChangelog(
+  options: Pick<ReleaseOptions, "version" | "skipTag" | "skipChangelogCheck">,
+) {
   return !options.skipTag && !options.skipChangelogCheck && !isPrerelease(options.version);
 }
 
@@ -248,7 +275,7 @@ export function missingChangelogArtifacts(version: string) {
 }
 
 export function changelogArtifacts(version: string) {
-  return [join("releases", `v${version}.md`), `docs/changelog.mdx#HyperFrames v${version}`];
+  return [posix.join("releases", `v${version}.md`), `docs/changelog.mdx#HyperFrames v${version}`];
 }
 
 export function unreviewedChangelogArtifacts(version: string) {
@@ -258,7 +285,7 @@ export function unreviewedChangelogArtifacts(version: string) {
 }
 
 function artifactExists(artifact: string) {
-  const [path, marker] = artifact.split("#");
+  const [path = artifact, marker] = artifact.split("#");
   const absolutePath = join(ROOT, path);
 
   if (!existsSync(absolutePath)) {
@@ -268,7 +295,7 @@ function artifactExists(artifact: string) {
 }
 
 function artifactHasGeneratedTodo(artifact: string) {
-  const [path, marker] = artifact.split("#");
+  const [path = artifact, marker] = artifact.split("#");
   const content = readFileSync(join(ROOT, path), "utf-8");
   if (!marker) {
     return hasGeneratedChangelogTodo(content);
@@ -278,7 +305,7 @@ function artifactHasGeneratedTodo(artifact: string) {
 }
 
 export function hasGeneratedChangelogTodo(content: string) {
-  return content.includes(CHANGELOG_REVIEW_TODO);
+  return content.includes(CHANGELOG_REVIEW_TODO) || content.includes(CHANGELOG_STYLE_NOTE);
 }
 
 export function docsChangelogEntryHasGeneratedTodo(content: string, marker: string) {
@@ -299,10 +326,11 @@ export function docsChangelogEntryHasGeneratedTodo(content: string, marker: stri
 
 export function releaseAllowedPaths(version: string) {
   return [
-    ...PACKAGES.map((pkg) => join(pkg, "package.json")),
-    ...PLUGINS.map((plugin) => join(plugin, "plugin.json")),
+    // These values are compared with Git's slash-separated path output.
+    ...PACKAGES.map((pkg) => posix.join(pkg, "package.json")),
+    ...PLUGINS,
     "docs/changelog.mdx",
-    join("releases", `v${version}.md`),
+    posix.join("releases", `v${version}.md`),
   ];
 }
 
@@ -331,7 +359,7 @@ export function splitNulList(output: string): string[] {
 
 export function findUnexpectedChanges(changedPaths: string[], allowedPaths: string[]): string[] {
   const allowed = new Set(allowedPaths);
-  return changedPaths.filter((path) => !allowed.has(path));
+  return changedPaths.filter((path) => !allowed.has(path) && !RELEASE_NOTES.test(path));
 }
 
 function assertNoUnexpectedChanges(changedPaths: string[], allowedPaths: string[]) {
@@ -352,11 +380,27 @@ function printReleaseNextSteps(version: string) {
     console.log(`Consumers install with: npm install @hyperframes/core@${distTag}`);
     console.log(`\nRun 'git push origin v${version}' to trigger the publish workflow.`);
   } else {
-    console.log(`\nRun the following to trigger the publish workflow:`);
-    console.log(`  git push origin main`);
-    console.log(`  git push origin v${version}`);
+    // A stable tag push does NOT publish — publish.yml's push trigger is
+    // `v*-*` (prerelease-only), and stable publishes exclusively from a merged
+    // release/v* PR. Printing the tag-push flow here sent a release straight to
+    // main with an unpublishable tag: the workflow never fired, and the stray
+    // tag then fails the next release's verify_remote_tag check.
+    console.log(`\nStable releases publish from a reviewed release PR, NOT a tag push.`);
+    console.log(`\nDo NOT push the local tag. Run:`);
+    console.log(`  git push origin HEAD:refs/heads/release/v${version}`);
+    console.log(`  gh pr create --base main --head release/v${version} --fill`);
+    // Every release bumps packages/studio and packages/player, which the
+    // captures gate watches, so it asks a version bump for before/after media.
+    // Its own hatch covers this: the watched diff is 4 lines of package.json.
     console.log(
-      `(push the specific tag, NOT 'git push --tags' — that fails on any pre-existing tag).`,
+      `\nThe PR body needs a '## No visible change' section — a release bumps` +
+        `\npackages/studio and packages/player, so scripts/check-pr-captures.mjs` +
+        `\notherwise demands before/after captures for a version bump.`,
+    );
+    console.log(
+      `\nMerging that PR publishes: the workflow checks out the merge SHA, creates` +
+        `\nthe v${version} tag there, publishes npm, and cuts the GitHub release.` +
+        `\nSee docs/contributing/release-channels.mdx.`,
     );
   }
 }

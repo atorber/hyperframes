@@ -3,6 +3,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   coversComposition,
+  getAllPreviewTargetsFromPointer,
   getPreviewTargetFromPointer,
   pauseStudioPreviewPlayback,
 } from "./studioPreviewHelpers";
@@ -23,6 +24,15 @@ function domRect(left: number, top: number, width: number, height: number): DOMR
 
 function stubRect(el: Element, rect: DOMRect): void {
   el.getBoundingClientRect = () => rect;
+}
+
+/** Create and attach a preview iframe, returning it with its (asserted) document. */
+function createPreviewIframe(): { iframe: HTMLIFrameElement; doc: Document } {
+  const iframe = document.createElement("iframe");
+  document.body.append(iframe);
+  const doc = iframe.contentDocument;
+  if (!doc) throw new Error("Expected iframe document");
+  return { iframe, doc };
 }
 
 describe("coversComposition (full-bleed canvas-pick exclusion)", () => {
@@ -80,6 +90,29 @@ describe("pauseStudioPreviewPlayback", () => {
     expect(siblingPause).not.toHaveBeenCalled();
   });
 
+  it("pauses a sealed preview by message, since its window refuses every other read", () => {
+    const postMessage = vi.fn();
+    // A cross-origin window: postMessage is allowed, any other property read throws.
+    const sealedWindow = new Proxy(
+      { postMessage },
+      {
+        get(target, key) {
+          if (key === "postMessage") return target.postMessage;
+          throw new DOMException(
+            "Blocked a frame from accessing a cross-origin frame.",
+            "SecurityError",
+          );
+        },
+      },
+    );
+    const iframe = { contentWindow: sealedWindow } as unknown as HTMLIFrameElement;
+
+    pauseStudioPreviewPlayback(iframe);
+
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(postMessage.mock.calls[0]?.[0]).toMatchObject({ action: "pause" });
+  });
+
   it("falls back to pausing timelines directly when __player is unavailable", () => {
     const timelinePause = vi.fn();
     const siblingPause = vi.fn();
@@ -105,11 +138,63 @@ describe("pauseStudioPreviewPlayback", () => {
 });
 
 describe("getPreviewTargetFromPointer", () => {
+  it("chooses the deepest headline through a transparent overflow mask", () => {
+    const { iframe, doc } = createPreviewIframe();
+    doc.body.innerHTML = `
+      <template id="source-template"></template>
+      <main data-composition-id="scene">
+        <section class="hl-block">
+          <div class="hl-mask" style="overflow: hidden; background: transparent">
+            <h1 class="hl-text">Launch title</h1>
+          </div>
+        </section>
+      </main>
+    `;
+    const scene = doc.querySelector<HTMLElement>("main")!;
+    const block = doc.querySelector<HTMLElement>(".hl-block")!;
+    const mask = doc.querySelector<HTMLElement>(".hl-mask")!;
+    const headline = doc.querySelector<HTMLElement>(".hl-text")!;
+    stubRect(iframe, domRect(0, 0, 400, 300));
+    stubRect(scene, domRect(0, 0, 400, 300));
+    stubRect(block, domRect(30, 30, 300, 100));
+    stubRect(mask, domRect(40, 40, 260, 64));
+    stubRect(headline, domRect(44, 44, 220, 48));
+    doc.elementsFromPoint = () => [headline, mask, block, scene];
+
+    expect(getPreviewTargetFromPointer(iframe, 80, 64)).toBe(headline);
+    iframe.remove();
+  });
+
+  it("hit-tests without adding styles to the preview document", () => {
+    const { iframe, doc } = createPreviewIframe();
+    doc.body.innerHTML = `<main data-composition-id="scene"><h1 id="headline">Title</h1></main>`;
+    const scene = doc.querySelector<HTMLElement>("main")!;
+    const headline = doc.getElementById("headline")!;
+    stubRect(iframe, domRect(0, 0, 400, 300));
+    stubRect(scene, domRect(0, 0, 400, 300));
+    stubRect(headline, domRect(40, 40, 160, 48));
+    const stylesAtHitTest: number[] = [];
+    doc.elementsFromPoint = () => {
+      stylesAtHitTest.push(doc.querySelectorAll("style").length + doc.adoptedStyleSheets.length);
+      return [headline, scene];
+    };
+    // First call runs the once-per-document inheritance probe, a body mutation.
+    expect(getPreviewTargetFromPointer(iframe, 80, 64)).toBe(headline);
+    const observer = new MutationObserver(() => {});
+    observer.observe(doc, { subtree: true, childList: true, attributes: true });
+
+    expect(getPreviewTargetFromPointer(iframe, 80, 64)).toBe(headline);
+    expect(getAllPreviewTargetsFromPointer(iframe, 80, 64)).toEqual([headline]);
+    const mutations = observer.takeRecords();
+    observer.disconnect();
+
+    expect(stylesAtHitTest).toEqual([0, 0, 0]);
+    expect(mutations).toEqual([]);
+    iframe.remove();
+  });
+
   it("skips candidates hidden from author hit-testing by inherited pointer-events:none", () => {
-    const iframe = document.createElement("iframe");
-    document.body.append(iframe);
-    const doc = iframe.contentDocument;
-    if (!doc) throw new Error("Expected iframe document");
+    const { iframe, doc } = createPreviewIframe();
 
     doc.body.innerHTML = `
       <main id="scene" data-composition-id="scene">
@@ -135,16 +220,13 @@ describe("getPreviewTargetFromPointer", () => {
     stubRect(overlay, domRect(0, 0, 360, 260));
     doc.elementsFromPoint = () => [overlay, overlayParent, headline, scene];
 
-    expect(getPreviewTargetFromPointer(iframe, 80, 64, "index.html")).toBe(headline);
+    expect(getPreviewTargetFromPointer(iframe, 80, 64)).toBe(headline);
 
     iframe.remove();
   });
 
   it("honors a CSS-class pointer-events:auto opt-in under a pointer-events:none ancestor", () => {
-    const iframe = document.createElement("iframe");
-    document.body.append(iframe);
-    const doc = iframe.contentDocument;
-    if (!doc) throw new Error("Expected iframe document");
+    const { iframe, doc } = createPreviewIframe();
 
     doc.head.innerHTML = `<style>.clickable { pointer-events: auto; }</style>`;
     doc.body.innerHTML = `
@@ -168,7 +250,61 @@ describe("getPreviewTargetFromPointer", () => {
     stubRect(clickableChild, domRect(40, 40, 80, 24));
     doc.elementsFromPoint = () => [clickableChild, overlayParent, scene];
 
-    expect(getPreviewTargetFromPointer(iframe, 60, 50, "index.html")).toBe(clickableChild);
+    expect(getPreviewTargetFromPointer(iframe, 60, 50)).toBe(clickableChild);
+
+    iframe.remove();
+  });
+
+  it("selects a full-bleed <video> instead of skipping to the element behind it", () => {
+    const { iframe, doc } = createPreviewIframe();
+
+    doc.body.innerHTML = `
+      <main id="scene" data-composition-id="scene">
+        <div id="backdrop"></div>
+        <video id="hero"></video>
+      </main>
+    `;
+
+    const scene = doc.getElementById("scene");
+    const backdrop = doc.getElementById("backdrop");
+    const hero = doc.getElementById("hero");
+    if (!scene || !backdrop || !hero) throw new Error("Expected preview fixture elements");
+
+    stubRect(iframe, domRect(0, 0, 400, 300));
+    stubRect(scene, domRect(0, 0, 400, 300));
+    stubRect(backdrop, domRect(0, 0, 400, 300));
+    // Full-bleed hero video painted on top of a full-bleed backdrop.
+    stubRect(hero, domRect(0, 0, 400, 300));
+    doc.elementsFromPoint = () => [hero, backdrop, scene];
+
+    // Before the fix the video was full-bleed-excluded and the picker fell through
+    // to the backdrop (or null). It must now return the video itself.
+    expect(getPreviewTargetFromPointer(iframe, 200, 150)).toBe(hero);
+
+    iframe.remove();
+  });
+
+  it("still excludes a full-bleed non-media container so clicks reach inner content", () => {
+    const { iframe, doc } = createPreviewIframe();
+
+    doc.body.innerHTML = `
+      <main id="scene" data-composition-id="scene">
+        <div id="wrapper"><h1 id="headline">Title</h1></div>
+      </main>
+    `;
+
+    const scene = doc.getElementById("scene");
+    const wrapper = doc.getElementById("wrapper");
+    const headline = doc.getElementById("headline");
+    if (!scene || !wrapper || !headline) throw new Error("Expected preview fixture elements");
+
+    stubRect(iframe, domRect(0, 0, 400, 300));
+    stubRect(scene, domRect(0, 0, 400, 300));
+    stubRect(wrapper, domRect(0, 0, 400, 300));
+    stubRect(headline, domRect(40, 40, 160, 48));
+    doc.elementsFromPoint = () => [headline, wrapper, scene];
+
+    expect(getPreviewTargetFromPointer(iframe, 80, 64)).toBe(headline);
 
     iframe.remove();
   });

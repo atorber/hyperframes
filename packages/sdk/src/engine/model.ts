@@ -5,8 +5,16 @@
  * go here. serialize() walks the live DOM; no separate mutable tree to sync.
  */
 
-import { parseHTML } from "linkedom";
-import { ensureHfIds } from "@hyperframes/core/hf-ids";
+import { isFullHtmlDocument, parseHTMLContent } from "@hyperframes/core/compiler/html-document";
+import { findTimelineScript } from "@hyperframes/core/gsap-parser-acorn";
+import { gsapScriptPath } from "./patches.js";
+import { findVariableDeclaration } from "./variableModel.js";
+import {
+  ensureHfIds,
+  isCompositionTemplate,
+  isNonContentElement,
+  walkCompositionDescendants,
+} from "@hyperframes/core/hf-ids";
 
 export interface ParsedDocument {
   document: Document;
@@ -14,16 +22,22 @@ export interface ParsedDocument {
   wrapped: boolean;
   /** ensureHfIds-stamped original HTML — used as fallback / diff base. */
   stamped: string;
+  /** Replayed deletes a script still looks up: left out of the live document, written back hidden by serialize. */
+  keptDeletes?: KeptDelete[];
+}
+
+export interface KeptDelete {
+  hfId: string;
+  html: string;
+  parentId: string | null;
+  siblingIndex: number;
 }
 
 export function parseMutable(html: string): ParsedDocument {
   const stamped = ensureHfIds(html);
-  const hasShell = /<!doctype|<html[\s>]/i.test(stamped);
-  const wrapped = !hasShell;
-  const { document } = wrapped
-    ? parseHTML(`<!DOCTYPE html><html><head></head><body>${stamped}</body></html>`)
-    : parseHTML(stamped);
-  return { document: document as unknown as Document, wrapped, stamped };
+  const wrapped = !isFullHtmlDocument(stamped);
+  const document = parseHTMLContent(stamped);
+  return { document, wrapped, stamped };
 }
 
 // ─── Element lookup ───────────────────────────────────────────────────────────
@@ -62,7 +76,7 @@ export function querySelectorAllDeep(root: Document | Element, selector: string)
   const walk = (parent: Element): void => {
     for (const child of Array.from(parent.children)) {
       if (child.tagName.toLowerCase() === "template") {
-        if (child.getAttribute("data-composition-id") !== null) walk(child);
+        if (isCompositionTemplate(child)) walk(child);
         continue;
       }
       if (child.matches(selector)) out.push(child);
@@ -90,48 +104,95 @@ function isCanonicalScope(el: Element): boolean {
   return true;
 }
 
+function scopedIdInPrefix(el: Element, scopePrefix: string): string | null {
+  const hfId = el.getAttribute("data-hf-id");
+  if (!hfId) return null;
+  return scopePrefix ? `${scopePrefix}/${hfId}` : hfId;
+}
+
+/**
+ * Walk the document body (unwrapping composition `<template>`s like `document.ts`)
+ * to find the element whose canonical scopedId equals `id`.
+ */
+export function findByExactScopedId(document: Document, id: string): Element | null {
+  const body = (document as Document & { body?: Element | null }).body ?? null;
+  if (!body) return null;
+  const visit = (child: Element, scopePrefix: string): Element | null => {
+    if (child.tagName.toLowerCase() === "template") {
+      return isCompositionTemplate(child) ? walk(child, scopePrefix) : null;
+    }
+    const scopedId = scopedIdInPrefix(child, scopePrefix);
+    if (scopedId === id) return child;
+    return walk(child, scopedId && isNewHostBoundary(child) ? scopedId : scopePrefix);
+  };
+  const walk = (parent: Element, scopePrefix: string): Element | null => {
+    for (const child of Array.from(parent.children)) {
+      const hit = visit(child, scopePrefix);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  return walk(body, "");
+}
+
+function walkScopedFallback(document: Document, id: string): Element | null {
+  let context: Element | Document = document;
+  for (const part of id.split("/")) {
+    const escaped = escapeHfId(part);
+    const matches = querySelectorAllDeep(context, `[data-hf-id="${escaped}"]`);
+    const found: Element | null =
+      (context === document ? matches.find((el) => isCanonicalScope(el)) : undefined) ??
+      matches[0] ??
+      null;
+    if (!found) return null;
+    context = found;
+  }
+  return context as Element;
+}
+
 /**
  * Resolve a bare or scoped hf-id to its DOM element.
- *
- * Bare id ("hf-x"): top-level document search. When the bare id is ambiguous
- * (duplicated across a sub-composition and the top level), prefer the canonical
- * (top-level) instance — the one whose scopedId equals the bare id — falling
- * back to document order when no canonical match exists. This matches
- * getElement()'s resolution rule so removeElement / getElement agree on which
- * instance an ambiguous bare id targets.
- *
- * Scoped id ("hf-HOST/hf-LEAF", any depth): each segment narrows the search
- * into the subtree of the previous match. This unambiguously addresses an
- * element inside a sub-composition even when bare ids collide.
+ * Bare ids prefer the canonical top-level match (falling back to a sub-composition's
+ * data-composition-id when no hf-id matches); scoped ids match exact host-chain
+ * scopedId first, then fall back to legacy segment narrowing.
  */
 export function resolveScoped(document: Document, id: string): Element | null {
-  const parts = id.split("/");
-
-  // Bare id: prefer the canonical (top-level) match when one exists, so
-  // resolution agrees with getElement (scopedId === id wins over document order).
-  if (parts.length === 1) {
+  if (!id.includes("/")) {
     const escaped = escapeHfId(id);
     const matches = querySelectorAllDeep(document, `[data-hf-id="${escaped}"]`);
     if (matches.length > 0) {
       return matches.find((el) => isCanonicalScope(el)) ?? matches[0] ?? null;
     }
-    // Fall back to a sub-composition ROOT addressed by its composition id. A
-    // host element carries data-hf-id (its own leaf id) AND data-composition-id
-    // (the id studio passes when targeting the sub-comp root). data-hf-id takes
-    // precedence above; only when no hf-id matches do we treat the bare id as a
-    // composition id, making comp-ids first-class resolvable addresses.
     return querySelectorAllDeep(document, `[data-composition-id="${escaped}"]`)[0] ?? null;
   }
 
-  let context: Element | Document = document;
-  for (const part of parts) {
-    const escaped = escapeHfId(part);
-    const found: Element | null =
-      querySelectorAllDeep(context, `[data-hf-id="${escaped}"]`)[0] ?? null;
-    if (!found) return null;
-    context = found;
+  return findByExactScopedId(document, id) ?? walkScopedFallback(document, id);
+}
+
+/**
+ * Bare leaf id from a scoped hf-id ("hf-HOST/hf-LEAF" → "hf-LEAF"; a bare id
+ * passes through unchanged). The live DOM's `data-hf-id` attribute never
+ * carries the host-chain prefix, so a consumer holding a scopedId (from
+ * getElements()/getElement()) needs this to query the rendered DOM directly.
+ */
+export function bareId(scopedId: string): string {
+  const parts = scopedId.split("/");
+  // split() always returns >=1 element, so this never actually falls through at
+  // runtime — the fallback exists to satisfy noUncheckedIndexedAccess, not as a
+  // reachable safety net.
+  return parts[parts.length - 1] ?? scopedId;
+}
+
+export function scopedIdForElement(el: Element): string | null {
+  const leaf = el.getAttribute("data-hf-id");
+  if (!leaf) return null;
+  const segments = [leaf];
+  for (let cur = el.parentElement; cur; cur = cur.parentElement) {
+    if (!isNewHostBoundary(cur)) continue;
+    const hostId = cur.getAttribute("data-hf-id");
+    if (hostId) segments.push(hostId);
   }
-  return context as Element;
+  return segments.reverse().join("/");
 }
 
 /**
@@ -144,16 +205,57 @@ export function resolveScoped(document: Document, id: string): Element | null {
  * A genuine nested host inside a sub-comp has a DIFFERENT dcf value.
  */
 export function isNewHostBoundary(el: Element): boolean {
+  if (el.tagName.toLowerCase() === "template") return false;
   const dcf = el.getAttribute("data-composition-file");
   if (!dcf) return false;
   const parentDcf = el.parentElement?.getAttribute("data-composition-file") ?? null;
   return dcf !== parentDcf;
 }
 
+/**
+ * The elements carrying `data-composition-variables`, in the runtime's merge
+ * order: `<html>`, then the composition root, whose entries win a shared id. A
+ * wrapped template/fragment comp has a synthetic `<html>` that serialize()
+ * strips, so only its root counts.
+ */
+export function declarationCarriers(document: Document, wrapped: boolean): Element[] {
+  const root = findRoot(document);
+  const html = wrapped
+    ? null
+    : (document as Document & { documentElement?: Element }).documentElement;
+  const carriers = [html, root].filter(
+    (el): el is Element => !!el?.hasAttribute("data-composition-variables"),
+  );
+  return [...new Set(carriers)];
+}
+
+/**
+ * Where a declaration op lands: the carrier that declares `id` (the root first,
+ * as it wins), else the root if it carries declarations, else `<html>` (the
+ * root div for wrapped comps).
+ */
+export function declarationElement(
+  document: Document,
+  wrapped: boolean,
+  id?: string,
+): Element | null {
+  const winnerFirst = declarationCarriers(document, wrapped).reverse();
+  const owner =
+    id === undefined ? undefined : winnerFirst.find((el) => findVariableDeclaration(el, id));
+  if (owner) return owner;
+  if (wrapped) return findRoot(document);
+  return (
+    winnerFirst[0] ?? (document as Document & { documentElement?: Element }).documentElement ?? null
+  );
+}
+
 export function findRoot(document: Document): Element | null {
   return (
     document.querySelector("[data-hf-root]") ??
     document.getElementById("stage") ??
+    // Descend into a composition <template> so a wrapped template sub-comp
+    // resolves to its inner [data-composition-id] root, not the <template> shell.
+    querySelectorAllDeep(document, "[data-composition-id]")[0] ??
     document.body?.firstElementChild ??
     null
   );
@@ -179,11 +281,11 @@ interface StyleDeclarationScan {
 }
 
 function advanceStyleDeclarationScan(scan: StyleDeclarationScan, ch: string, next: string): void {
+  if (ch === "\\" && next) {
+    scan.skip = true;
+    return;
+  }
   if (scan.quote) {
-    if (ch === "\\" && next) {
-      scan.skip = true;
-      return;
-    }
     if (ch === scan.quote) scan.quote = null;
     return;
   }
@@ -269,31 +371,92 @@ function isHTMLElementTarget(el: Element): boolean {
   return "style" in el;
 }
 
-function resolveSingleChildTextTarget(el: Element): Element | null {
-  const inner = el.children.length === 1 ? el.firstElementChild : null;
-  return inner && isHTMLElementTarget(inner) ? inner : null;
+// Void elements can't hold text, so a lone `<br>`/`<img>`/`<hr>`/… child is
+// never the element's text target. Treating one as such made getOwnText read
+// "" (→ `text: null`, surfaced as "not editable") and setOwnText write into the
+// void element, corrupting it — e.g. a `<br>` gained a text child and
+// serialized as invalid `</br>`.
+const VOID_TEXT_TARGET_TAGS = new Set([
+  "AREA",
+  "BASE",
+  "BR",
+  "COL",
+  "EMBED",
+  "HR",
+  "IMG",
+  "INPUT",
+  "LINK",
+  "META",
+  "PARAM",
+  "SOURCE",
+  "TRACK",
+  "WBR",
+]);
+
+function isBrElement(node: Node): boolean {
+  return node.nodeType === 1 && (node as Element).tagName === "BR";
 }
 
-/** Read the text target used by SDK setText. */
+/** A flat text leaf: no element children, or only `<br>` line breaks
+ *  (e.g. `<h1>First<br>Second</h1>`). Such an element's entire content is its
+ *  own text, so setText owns it end-to-end. Vacuously true for zero children. */
+function isTextOrBrLeaf(el: Element): boolean {
+  return Array.from(el.children).every((child) => child.tagName === "BR");
+}
+
+function resolveSingleChildTextTarget(el: Element): Element | null {
+  const inner = el.children.length === 1 ? el.firstElementChild : null;
+  if (!inner || !isHTMLElementTarget(inner)) return null;
+  if (VOID_TEXT_TARGET_TAGS.has(inner.tagName) || isNonContentElement(inner)) return null;
+  return inner;
+}
+
+/** Read the text target used by SDK setText. `<br>` line breaks are surfaced as
+ *  "\n" so a multi-line leaf round-trips through setOwnText. */
 export function getOwnText(el: Element): string {
   const singleChild = resolveSingleChildTextTarget(el);
   if (singleChild) return singleChild.textContent ?? "";
   let text = "";
   el.childNodes.forEach((n) => {
     if (n.nodeType === 3) text += (n as Text).nodeValue ?? "";
+    else if (isBrElement(n)) text += "\n";
   });
   return text;
 }
 
-/** Replace the SDK text target without destroying multi-child element structure. */
-export function setOwnText(el: Element, text: string): void {
+/** The element, or its lone child, is a script, style or other non-content element. */
+function declinesText(el: Element): boolean {
+  const lone = el.children.length === 1 ? el.firstElementChild : null;
+  return isNonContentElement(el) || (lone !== null && isNonContentElement(lone));
+}
+
+/** Replace the SDK text target, keeping multi-child structure; false, writing nothing, on non-content. */
+export function setOwnText(el: Element, text: string): boolean {
+  if (declinesText(el)) return false;
   const singleChild = resolveSingleChildTextTarget(el);
   if (singleChild) {
     singleChild.textContent = text;
-    return;
+    return true;
   }
 
   const doc = el.ownerDocument;
+
+  // Flat text leaf (text and/or `<br>` only): rebuild the text/`<br>` run from
+  // the "\n"-separated value — the inverse of getOwnText. Existing `<br>` nodes
+  // are reused in order so their identity (data-hf-id, etc.) survives an edit
+  // that keeps the line, and a new one is only minted when a line is added.
+  // Never writes text into a `<br>`, so no `</br>` corruption.
+  if (isTextOrBrLeaf(el)) {
+    const spareBrs = Array.from(el.children).filter((child) => child.tagName === "BR");
+    while (el.firstChild) el.removeChild(el.firstChild);
+    const lines = text.split("\n");
+    lines.forEach((line, index) => {
+      if (index > 0) el.appendChild(spareBrs.shift() ?? doc.createElement("br"));
+      if (line) el.appendChild(doc.createTextNode(line));
+    });
+    return true;
+  }
+
   const children = Array.from(el.childNodes);
   // Track original position of the first text node so we restore there, not at firstChild.
   let firstTextIdx = -1;
@@ -312,6 +475,7 @@ export function setOwnText(el: Element, text: string): void {
     const ref = firstTextIdx >= 0 ? (current[firstTextIdx] ?? null) : null;
     el.insertBefore(doc.createTextNode(text), ref);
   }
+  return true;
 }
 
 // ─── CSS style helpers ────────────────────────────────────────────────────────
@@ -343,36 +507,98 @@ export function setStyleSheet(document: Document, css: string): void {
 
 // ─── GSAP script helpers ──────────────────────────────────────────────────────
 
-function findGsapScriptElement(document: Document): Element | null {
-  const scripts = document.querySelectorAll("script");
-  for (const script of Array.from(scripts)) {
-    const text = script.textContent ?? "";
-    if (text.includes("gsap") || text.includes("ScrollTrigger"))
-      return script as unknown as Element;
-  }
-  return null;
+function findScriptElementsDeep(document: Document): Element[] {
+  const scripts: Element[] = [];
+  walkCompositionDescendants(document, (child) => {
+    if (child.tagName.toLowerCase() === "script") scripts.push(child);
+  });
+  return scripts;
 }
 
-export function getGsapScript(document: Document): string | null {
-  const el = findGsapScriptElement(document);
-  return el ? (el.textContent ?? "") : null;
+function isGsapScriptText(text: string): boolean {
+  return text.includes("gsap") || text.includes("__timelines") || text.includes("ScrollTrigger");
 }
 
-export function setGsapScript(document: Document, newScript: string): void {
-  const existing = findGsapScriptElement(document);
-  if (!newScript) {
-    existing?.remove();
-    return;
+export function getGsapScripts(document: Document): string[] {
+  return findScriptElementsDeep(document)
+    .map((script) => script.textContent ?? "")
+    .filter(isGsapScriptText);
+}
+
+/** `host` as a sub-composition scope, or null for the top level: the root and any composition holding it. */
+function asScope(document: Document, host: Element | null): Element | null {
+  const root = findRoot(document);
+  return host === null || (root !== null && (host === root || host.contains(root))) ? null : host;
+}
+
+const compositionScopeOf = (document: Document, el: Element) =>
+  asScope(document, el.parentElement?.closest("[data-composition-id]") ?? null);
+
+/** One composition's GSAP script: its text, the patch path that names it, and a writer ("" removes it). */
+export interface GsapScriptSlot {
+  readonly element: Element | null;
+  readonly text: string | null;
+  readonly path: string;
+  write(next: string): void;
+}
+
+function slotFor(document: Document, scope: Element | null): GsapScriptSlot {
+  const scripts = findScriptElementsDeep(document).filter(
+    (s) => compositionScopeOf(document, s) === scope,
+  );
+  const element =
+    findTimelineScript(scripts) ??
+    scripts.find((s) => isGsapScriptText(s.textContent ?? "")) ??
+    null;
+  return {
+    element,
+    text: element ? (element.textContent ?? "") : null,
+    path: gsapScriptPath(scope ? (scope.getAttribute("data-hf-id") ?? "") : null),
+    write(next) {
+      if (!next) return element?.remove();
+      const target = element ?? document.createElement("script");
+      if (!element) {
+        const parent =
+          scope ??
+          (document.querySelector("head") as unknown as Element | null) ??
+          (document.body as unknown as Element);
+        parent.appendChild(target);
+      }
+      target.textContent = next;
+    },
+  };
+}
+
+/** The script of the nearest composition around `el` that has one: the timeline that drives it. */
+export function gsapScriptFor(document: Document, el: Element | null): GsapScriptSlot {
+  let scope = el ? compositionScopeOf(document, el) : null;
+  for (let slot = slotFor(document, scope); scope; slot = slotFor(document, scope)) {
+    if (slot.element) return slot;
+    scope = compositionScopeOf(document, scope);
   }
-  let el = existing;
-  if (!el) {
-    el = document.createElement("script") as unknown as Element;
-    const head =
-      (document.querySelector("head") as unknown as Element | null) ??
-      (document.body as unknown as Element);
-    (head as any).appendChild(el);
+  return slotFor(document, null);
+}
+
+/** The script of the sub-composition hosted by the element `hostHfId` names; null means the top level. */
+export function gsapScriptOfHost(document: Document, hostHfId: string | null): GsapScriptSlot {
+  if (hostHfId === null) return slotFor(document, null);
+  const host = querySelectorAllDeep(document, `[data-hf-id="${escapeHfId(hostHfId)}"]`)[0] ?? null;
+  return slotFor(document, asScope(document, host));
+}
+
+/** The first composition's script that `holds` accepts, else the top level's. */
+export function gsapScriptWhere(
+  document: Document,
+  holds: (script: string) => boolean,
+): GsapScriptSlot {
+  const scopes = new Set(
+    findScriptElementsDeep(document).map((s) => compositionScopeOf(document, s)),
+  );
+  for (const scope of scopes) {
+    const slot = slotFor(document, scope);
+    if (slot.text && holds(slot.text)) return slot;
   }
-  el.textContent = newScript;
+  return slotFor(document, null);
 }
 
 // ─── Sibling index ────────────────────────────────────────────────────────────

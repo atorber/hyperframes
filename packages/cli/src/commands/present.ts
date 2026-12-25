@@ -1,4 +1,6 @@
-import { defineCommand } from "citty";
+import { referencedFontResponse } from "@hyperframes/share/referencedFont.mjs";
+import { failUsage, setCommandExitCode } from "../utils/commandResult.js";
+import { defineCommand } from "../utils/defineCommand.js";
 import type { Example } from "./_examples.js";
 import { existsSync, readFileSync } from "node:fs";
 
@@ -10,9 +12,14 @@ export const examples: Example[] = [
   ["Open with a specific browser", "hyperframes present --browser-path /usr/bin/chromium"],
 ];
 import { resolve } from "node:path";
-import * as clack from "@clack/prompts";
+import * as clack from "../ui/prompts.js";
 import { c } from "../ui/colors.js";
-import { resolveProject } from "../utils/project.js";
+import { resolveProject, type ProjectDir } from "../utils/project.js";
+import { normalizeErrorMessage } from "../utils/errorMessage.js";
+import { parsePort } from "../utils/port.js";
+import type { Hono } from "hono";
+import { terminalText } from "@hyperframes/core";
+import { requestSubPath } from "@hyperframes/studio-server";
 import {
   openBrowser,
   parseRemoteDebuggingPort,
@@ -22,8 +29,15 @@ import {
   resolvePlayerPath,
   resolveSlideshowPath,
   listenOnFreePort,
+  refuseUnknownHosts,
+  refuseFramingByOtherSites,
+  sandboxForAnotherSite,
+  scriptsAfterWorkersDropped,
   assetContentType,
 } from "../utils/compositionServer.js";
+import { isPrivateCompositionFile } from "../utils/privateProjectFile.js";
+import { escapeHtml } from "../utils/escapeHtml.js";
+import { refuseStrayRequestsInertly } from "../utils/strayRequestRefusal.js";
 
 export default defineCommand({
   meta: {
@@ -45,13 +59,18 @@ export default defineCommand({
     },
   },
   async run({ args }) {
+    let startPort: number;
+    try {
+      startPort = parsePort(args.port ?? "3004");
+    } catch (error) {
+      clack.log.error(terminalText(normalizeErrorMessage(error)));
+      failUsage();
+    }
     const project = resolveProject(args.dir);
-    const startPort = parseInt(args.port ?? "3004", 10);
 
     if (args["user-data-dir"] && !args["browser-path"]) {
       clack.log.error("--user-data-dir requires --browser-path");
-      process.exitCode = 1;
-      return;
+      failUsage();
     }
     const depsError = validateRemoteDebuggingPortDeps({
       browserPath: args["browser-path"] as string | undefined,
@@ -60,8 +79,7 @@ export default defineCommand({
     });
     if (depsError) {
       clack.log.error(depsError);
-      process.exitCode = 1;
-      return;
+      failUsage();
     }
     let remoteDebuggingPort: number | undefined;
     try {
@@ -69,9 +87,8 @@ export default defineCommand({
         args["remote-debugging-port"] as string | undefined,
       );
     } catch (err) {
-      clack.log.error((err as Error).message);
-      process.exitCode = 1;
-      return;
+      clack.log.error(terminalText((err as Error).message));
+      failUsage();
     }
 
     const playerPath = resolvePlayerPath();
@@ -80,7 +97,7 @@ export default defineCommand({
       clack.log.error(
         "@hyperframes/player not found. Run `bun run --cwd packages/player build` first.",
       );
-      process.exitCode = 1;
+      setCommandExitCode(1);
       return;
     }
 
@@ -91,10 +108,10 @@ export default defineCommand({
     const islandMatch = slideshowIslandRegex("i").exec(indexHtml);
     if (!islandMatch?.[1]) {
       clack.log.error(
-        `No slideshow island found in ${project.indexPath}. ` +
+        `No slideshow island found in ${terminalText(project.indexPath)}. ` +
           `Add a <script type="application/hyperframes-slideshow+json"> block — see /hyperframes (slideshow).`,
       );
-      process.exitCode = 1;
+      setCommandExitCode(1);
       return;
     }
     const islandJson = islandMatch[1].trim();
@@ -104,48 +121,16 @@ export default defineCommand({
       JSON.parse(islandJson);
     } catch (err) {
       clack.log.error(
-        `Slideshow island in ${project.indexPath} is not valid JSON: ${(err as Error).message}`,
+        terminalText(
+          `Slideshow island in ${project.indexPath} is not valid JSON: ${(err as Error).message}`,
+        ),
       );
-      process.exitCode = 1;
+      setCommandExitCode(1);
       return;
     }
 
-    const { Hono } = await import("hono");
     const { createAdaptorServer } = await import("@hono/node-server");
-    const { isSafePath } = await import("@hyperframes/core/studio-api");
-
-    const app = new Hono();
-
-    app.get("/player.js", (ctx) =>
-      ctx.body(readFileSync(playerPath, "utf-8"), 200, {
-        "Content-Type": "application/javascript",
-        "Cache-Control": "no-cache",
-      }),
-    );
-    app.get("/slideshow.js", (ctx) =>
-      ctx.body(readFileSync(slideshowPath, "utf-8"), 200, {
-        "Content-Type": "application/javascript",
-        "Cache-Control": "no-cache",
-      }),
-    );
-    // Serve composition files raw. Slideshow compositions self-drive their own
-    // timelines (no engine runtime injected) — the same model demo.html / the
-    // standalone harness use; injecting a runtime would leave the composition
-    // engine-paused and blank.
-    app.get("/composition/*", (ctx) => {
-      const reqPath = ctx.req.path.replace("/composition/", "");
-      const filePath = resolve(project.dir, reqPath);
-      // Security: canonicalizes symlinks + guards the trailing separator so neither
-      // an in-project symlink nor a sibling dir sharing the prefix can escape.
-      if (!isSafePath(project.dir, filePath)) return ctx.text("Forbidden", 403);
-      if (!existsSync(filePath)) return ctx.text("Not found", 404);
-      if (filePath.endsWith(".html")) return ctx.html(readFileSync(filePath, "utf-8"));
-      return ctx.body(readFileSync(filePath), 200, { "Content-Type": assetContentType(filePath) });
-    });
-
-    // Both the presenter window and the audience window (opened by present() with
-    // ?mode=audience) load this same page; the component reads the mode from the URL.
-    app.get("/", (ctx) => ctx.html(buildPresentPage(project.name, islandJson)));
+    const app = await buildPresentApp(project, islandJson, { playerPath, slideshowPath });
 
     clack.intro(c.bold("hyperframes present"));
     const s = clack.spinner();
@@ -160,7 +145,7 @@ export default defineCommand({
     if (actualPort !== startPort) {
       console.log(`  ${c.warn(`Port ${startPort} is in use, using ${actualPort} instead`)}`);
     }
-    console.log(`  ${c.dim("Deck")}      ${c.accent(project.name)}`);
+    console.log(`  ${c.dim("Deck")}      ${c.accent(terminalText(project.name))}`);
     console.log(`  ${c.dim("Present")}   ${c.accent(url)}`);
     console.log();
     console.log(
@@ -187,13 +172,48 @@ export default defineCommand({
   },
 });
 
+export async function buildPresentApp(
+  project: ProjectDir,
+  islandJson: string,
+  bundles: { playerPath: string; slideshowPath: string },
+): Promise<Hono> {
+  const { Hono } = await import("hono");
+  const app = new Hono();
+  refuseStrayRequestsInertly(app);
+  refuseUnknownHosts(app);
+  refuseFramingByOtherSites(app);
+
+  app.get("/player.js", (ctx) =>
+    ctx.body(readFileSync(bundles.playerPath, "utf-8"), 200, {
+      "Content-Type": "application/javascript",
+      "Cache-Control": "no-cache",
+    }),
+  );
+  app.get("/slideshow.js", (ctx) =>
+    ctx.body(readFileSync(bundles.slideshowPath, "utf-8"), 200, {
+      "Content-Type": "application/javascript",
+      "Cache-Control": "no-cache",
+    }),
+  );
+  // Serve composition files raw. Slideshow compositions self-drive their own
+  // timelines (no engine runtime injected) — the same model demo.html / the
+  // standalone harness use; injecting a runtime would leave the composition
+  // engine-paused and blank.
+  await registerPresentCompositionRoute(app, project);
+
+  // Both the presenter window and the audience window (opened by present() with
+  // ?mode=audience) load this same page; the component reads the mode from the URL.
+  app.get("/", (ctx) => ctx.html(buildPresentPage(project.name, islandJson)));
+  return app;
+}
+
 function buildPresentPage(projectName: string, islandJson: string): string {
   return `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>${escHtml(projectName)} — Presenter</title>
+    <title>${escapeHtml(projectName)} — Presenter</title>
     <script>
       // Retitle the audience tab so the two tabs are distinguishable in the
       // browser tab strip and in Meet's "Share a tab" picker.
@@ -207,8 +227,7 @@ function buildPresentPage(projectName: string, islandJson: string): string {
       hyperframes-slideshow { display: block; position: relative; width: 100vw; height: 100vh; }
       hyperframes-player { position: absolute; inset: 0; }
     </style>
-    <script src="/player.js"></script>
-    <script src="/slideshow.js"></script>
+    ${scriptsAfterWorkersDropped(["/player.js", "/slideshow.js"])}
   </head>
   <body>
     <hyperframes-slideshow tabindex="0" sound>
@@ -301,10 +320,27 @@ ${islandJson}
 </html>`;
 }
 
-function escHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+export async function registerPresentCompositionRoute(
+  app: Hono,
+  project: ProjectDir,
+): Promise<void> {
+  const { isSafePath } = await import("@hyperframes/core/studio-api");
+  sandboxForAnotherSite(app, "/composition/*");
+  app.get("/composition/*", async (ctx) => {
+    const reqPath = requestSubPath(ctx.req.url, "composition");
+    if (reqPath === null) return ctx.text("Not found", 404);
+    const filePath = resolve(project.dir, reqPath);
+    // Security: canonicalizes symlinks + guards the trailing separator so neither
+    // an in-project symlink nor a sibling dir sharing the prefix can escape.
+    if (!isSafePath(project.dir, filePath)) return ctx.text("Forbidden", 403);
+    if (isPrivateCompositionFile(project.dir, filePath)) {
+      return (
+        (await referencedFontResponse(project.dir, reqPath, ctx.req.raw.method)) ??
+        ctx.text("Not found", 404)
+      );
+    }
+    if (!existsSync(filePath)) return ctx.text("Not found", 404);
+    if (filePath.endsWith(".html")) return ctx.html(readFileSync(filePath, "utf-8"));
+    return ctx.body(readFileSync(filePath), 200, { "Content-Type": assetContentType(filePath) });
+  });
 }

@@ -1,4 +1,4 @@
-// fallow-ignore-file unused-file
+// fallow-ignore-file unused-file complexity
 /**
  * HyperFrames early stub — injected at the very start of `<head>` before any
  * other scripts run. Compiled to an IIFE by scripts/build-hf-early-stub.ts.
@@ -84,21 +84,21 @@ interface TimelineOperation {
  * forwarded delegation on `proxy.__hfReal`.
  */
 interface GsapTimeline {
-  to(...args: unknown[]): unknown;
-  from(...args: unknown[]): unknown;
-  fromTo(...args: unknown[]): unknown;
-  set(...args: unknown[]): unknown;
-  pause(...args: unknown[]): unknown;
-  play(...args: unknown[]): unknown;
-  seek(...args: unknown[]): unknown;
-  totalTime(...args: unknown[]): unknown;
-  time(...args: unknown[]): unknown;
-  duration(...args: unknown[]): unknown;
-  add(...args: unknown[]): unknown;
-  getChildren(...args: unknown[]): unknown[];
-  paused(...args: unknown[]): unknown;
-  timeScale(...args: unknown[]): unknown;
-  kill(): void;
+  to?(...args: unknown[]): unknown;
+  from?(...args: unknown[]): unknown;
+  fromTo?(...args: unknown[]): unknown;
+  set?(...args: unknown[]): unknown;
+  pause?(...args: unknown[]): unknown;
+  play?(...args: unknown[]): unknown;
+  seek?(...args: unknown[]): unknown;
+  totalTime?(...args: unknown[]): unknown;
+  time?(...args: unknown[]): unknown;
+  duration?(...args: unknown[]): unknown;
+  add?(...args: unknown[]): unknown;
+  getChildren?(...args: unknown[]): unknown[];
+  paused?(...args: unknown[]): unknown;
+  timeScale?(...args: unknown[]): unknown;
+  kill?(): void;
   [key: string]: unknown;
 }
 
@@ -124,9 +124,20 @@ interface TimelineProxy extends GsapTimeline {
 
 const BATCH_SIZE = 100;
 const activeProxies: TimelineProxy[] = [];
+const proxyOfReal = new WeakMap<object, TimelineProxy>();
 const pendingOperations: TimelineOperation[] = [];
 let batchScheduled = false;
 let publishCheckScheduled = false;
+/**
+ * Tween targets animated with 3D transform vars (rotationX / rotationY /
+ * transformPerspective). drawElementImage cannot paint 3D transforms — the
+ * engine's threeDProjection module re-projects these elements via WebGL and
+ * reads this list at init to find targets whose transform is still flat at
+ * t=0 (to()-style tweens never show up in a computed-style scan). Exposed as
+ * window.__hf3dTweenTargets. rotationZ/rotation stay 2D and are not
+ * recorded; a bare `z` without perspective has no visual effect.
+ */
+const threeDTweenTargets = new Set<unknown>();
 
 function requestBatchFrame(callback: FrameRequestCallback): number {
   const originalRequestAnimationFrame = window.__HF_VIRTUAL_TIME__?.originalRequestAnimationFrame;
@@ -158,6 +169,52 @@ function unwrapTimelineArg(arg: unknown): unknown {
   return arg;
 }
 
+/**
+ * Record tween targets (3D + all-targets) from a tween call's args so the
+ * engine's 3D projection and at-risk scans can see to()-style tweens whose
+ * computed style is still flat/opaque at t=0. Pure observer — tween args are
+ * NEVER modified on their way to GSAP.
+ *
+ * (The former fast-capture opacity → autoAlpha rewrite that lived here was
+ * removed: it existed for crbug 521861819 — fixed in Chrome 151, the pinned
+ * floor — and the rewrite itself measured ~28 dB of damage on comps whose
+ * fades it touched. drawElementImage now captures animated opacity correctly
+ * when the capture is synchronized via canvas.requestPaint(); see the
+ * engine's drawElementService.)
+ */
+function observeTweenCall(method: TimelineOperationMethod, args: unknown[]): void {
+  if (method !== "add") recordThreeDTweenTarget(args);
+}
+
+function varsHasThreeD(vars: unknown): boolean {
+  if (vars === null || typeof vars !== "object" || Array.isArray(vars)) return false;
+  const record = vars as Record<string, unknown>;
+  return "rotationX" in record || "rotationY" in record || "transformPerspective" in record;
+}
+
+/** Every tween target, regardless of vars — the 3D projection's quad
+ * textures are rasterized once at init, so any GSAP-animated element inside
+ * a quad's subtree makes that quad unprojectable (the engine falls back). */
+const allTweenTargets = new Set<unknown>();
+
+// fallow-ignore-next-line complexity
+function recordThreeDTweenTarget(args: unknown[]): void {
+  const target = args[0];
+  if (target === null || target === undefined) return;
+  const w = window as Window & {
+    __hf3dTweenTargets?: unknown[];
+    __hfAllTweenTargets?: unknown[];
+  };
+  if (!allTweenTargets.has(target)) {
+    allTweenTargets.add(target);
+    w.__hfAllTweenTargets = Array.from(allTweenTargets);
+  }
+  if (varsHasThreeD(args[1]) || varsHasThreeD(args[2])) {
+    threeDTweenTargets.add(target);
+    w.__hf3dTweenTargets = Array.from(threeDTweenTargets);
+  }
+}
+
 function applyTimelineOperation(entry: TimelineOperation): void {
   const real = entry.proxy.__hfReal;
   const fn = real[entry.method];
@@ -172,6 +229,7 @@ function enqueueTimelineOperation(
   method: TimelineOperationMethod,
   args: unknown[],
 ): TimelineProxy {
+  observeTweenCall(method, args);
   const entry = { proxy, method, args };
   proxy.__hfQueue.push(entry);
   pendingOperations.push(entry);
@@ -247,7 +305,10 @@ function scheduleBatch(): void {
  * Methods queued for rAF-based batch flush (mutating tween additions).
  * These return the proxy for chaining and never synchronously flush.
  */
-const BATCHED_METHODS = new Set(["to", "from", "fromTo", "set", "add"]);
+const BATCHED_METHODS: readonly TimelineOperationMethod[] = ["to", "from", "fromTo", "set", "add"];
+const BATCHED_METHOD_SET = new Set<string>(BATCHED_METHODS);
+const CHAINED_METHODS = ["pause", "play", "seek"] as const;
+const ACCESSOR_METHODS = ["totalTime", "time", "duration", "paused", "timeScale"] as const;
 
 /**
  * Walk the real timeline's prototype chain and generate forwarding stubs on
@@ -263,11 +324,15 @@ function forwardRemainingMethods(proxy: TimelineProxy, real: GsapTimeline): void
   let obj: object | null = real as object;
   while (obj !== null && obj !== Object.prototype) {
     for (const key of Object.getOwnPropertyNames(obj)) {
-      if (key === "constructor" || key === "then" || key in proxy || BATCHED_METHODS.has(key))
+      if (key === "constructor" || key === "then" || key in proxy || BATCHED_METHOD_SET.has(key))
         continue;
       if (key.charAt(0) === "_") continue;
       const desc = Object.getOwnPropertyDescriptor(obj, key);
-      if (!desc || typeof desc.value !== "function") continue;
+      if (!desc) continue;
+      if (typeof desc.value !== "function") {
+        forwardMember(proxy, real, key);
+        continue;
+      }
       const fn = desc.value as (...a: unknown[]) => unknown;
       (proxy as Record<string, unknown>)[key] = function (
         this: unknown,
@@ -282,106 +347,75 @@ function forwardRemainingMethods(proxy: TimelineProxy, real: GsapTimeline): void
   }
 }
 
-/**
- * Create a queuing proxy around a real GSAP timeline.
- *
- * Batched methods (to/from/fromTo/set/add) queue operations for rAF flush.
- * All other methods on the real timeline are forwarded via dynamically
- * generated stubs that flush pending operations before delegating. This
- * uses a plain object — not `new Proxy` — because Chrome's headless shell
- * hangs when Proxy traps are exposed during page.goto navigation (Symbol
- * probing, thenable checks, DevTools serialization).
- */
+// Live, so queued adds and GSAP's own writes (labels, parent) show;
+// a wrapped timeline reads as its proxy.
+function forwardMember(proxy: TimelineProxy, real: GsapTimeline, key: string): void {
+  Object.defineProperty(proxy, key, {
+    configurable: true,
+    enumerable: true,
+    get(): unknown {
+      if (pendingOperations.length > 0) flushPendingOperations();
+      const value = real[key];
+      return proxyOfReal.get(value as object) ?? value;
+    },
+    set(value: unknown): void {
+      if (pendingOperations.length > 0) flushPendingOperations();
+      real[key] = unwrapTimelineArg(value);
+    },
+  });
+}
+
+// Wrap a timeline with rAF-batched mutators; attach only methods present on `real` so runtime
+// feature checks (`typeof tl.timeScale === "function"`, `tl.kill?.()`) never trip on custom timelines.
 function wrapTimeline(real: GsapTimeline): TimelineProxy {
   const proxy: TimelineProxy = {
     __hfReal: real,
     __hfQueue: [],
     __hfIsProxy: true,
-
-    to(...args: unknown[]): TimelineProxy {
-      return enqueueTimelineOperation(proxy, "to", args);
-    },
-    from(...args: unknown[]): TimelineProxy {
-      return enqueueTimelineOperation(proxy, "from", args);
-    },
-    fromTo(...args: unknown[]): TimelineProxy {
-      return enqueueTimelineOperation(proxy, "fromTo", args);
-    },
-    set(...args: unknown[]): TimelineProxy {
-      return enqueueTimelineOperation(proxy, "set", args);
-    },
-    add(...args: unknown[]): TimelineProxy {
-      return enqueueTimelineOperation(proxy, "add", args);
-    },
-
-    pause(...args: unknown[]): TimelineProxy {
-      flushPendingOperations();
-      real.pause(...args);
-      return proxy;
-    },
-    play(...args: unknown[]): TimelineProxy {
-      flushPendingOperations();
-      real.play(...args);
-      return proxy;
-    },
-    seek(...args: unknown[]): TimelineProxy {
-      flushPendingOperations();
-      real.seek(...args);
-      return proxy;
-    },
-    totalTime(...args: unknown[]): unknown {
-      flushPendingOperations();
-      if (args.length > 0) {
-        real.totalTime(...args);
-        return proxy;
-      }
-      return real.totalTime();
-    },
-    time(...args: unknown[]): unknown {
-      flushPendingOperations();
-      if (args.length > 0) {
-        real.time(...args);
-        return proxy;
-      }
-      return real.time();
-    },
-    duration(...args: unknown[]): unknown {
-      flushPendingOperations();
-      if (args.length > 0) {
-        real.duration(...args);
-        return proxy;
-      }
-      return real.duration();
-    },
-    getChildren(...args: unknown[]): unknown[] {
-      flushPendingOperations();
-      const children = real.getChildren(...args);
-      return Array.isArray(children) ? children : [];
-    },
-    paused(...args: unknown[]): unknown {
-      flushPendingOperations();
-      if (args.length > 0) {
-        real.paused(...args);
-        return proxy;
-      }
-      return real.paused();
-    },
-    timeScale(...args: unknown[]): unknown {
-      flushPendingOperations();
-      if (args.length > 0) {
-        real.timeScale(...args);
-        return proxy;
-      }
-      return real.timeScale();
-    },
-    kill(): void {
-      flushPendingOperations();
-      real.kill();
-    },
   };
+
+  for (const method of BATCHED_METHODS) {
+    if (typeof real[method] !== "function") continue;
+    proxy[method] = (...args: unknown[]): TimelineProxy =>
+      enqueueTimelineOperation(proxy, method, args);
+  }
+  for (const method of CHAINED_METHODS) {
+    if (typeof real[method] !== "function") continue;
+    proxy[method] = (...args: unknown[]): TimelineProxy => {
+      flushPendingOperations();
+      (real[method] as (...a: unknown[]) => unknown).apply(real, args);
+      return proxy;
+    };
+  }
+  for (const method of ACCESSOR_METHODS) {
+    if (typeof real[method] !== "function") continue;
+    proxy[method] = (...args: unknown[]): unknown => {
+      flushPendingOperations();
+      const fn = real[method] as (...a: unknown[]) => unknown;
+      if (args.length > 0) {
+        fn.apply(real, args);
+        return proxy;
+      }
+      return fn.call(real);
+    };
+  }
+  if (typeof real.getChildren === "function") {
+    proxy.getChildren = (...args: unknown[]): unknown[] => {
+      flushPendingOperations();
+      const children = real.getChildren!(...args);
+      return Array.isArray(children) ? children : [];
+    };
+  }
+  if (typeof real.kill === "function") {
+    proxy.kill = (): void => {
+      flushPendingOperations();
+      real.kill!();
+    };
+  }
 
   forwardRemainingMethods(proxy, real);
 
+  proxyOfReal.set(real, proxy);
   activeProxies.push(proxy);
   return proxy;
 }
@@ -394,8 +428,7 @@ if (typeof window !== "undefined") {
   // Expose a synchronous flush so headless renderers can drain the queue
   // instantly instead of waiting for rAF-based batch ticks. Also force-
   // publishes the "timelines built" signal immediately (normally deferred
-  // via setTimeout(0)) — the caller guarantees page scripts have finished
-  // loading, so no more operations can arrive after the flush.
+  // via setTimeout(0)). Scripts that wait for fonts queue later; duration() drains them.
   (window as Record<string, unknown>).__hfFlushSync = () => {
     flushPendingOperations();
     if (pendingOperations.length === 0 && window.__hfTimelinesBuilding) {
@@ -407,6 +440,9 @@ if (typeof window !== "undefined") {
   // `gsap.timeline()` before any user script calls it. GSAP is not yet
   // loaded when this stub runs — it loads via a <script> tag in the HTML body.
   let _realGsap: GsapInstance | null = null;
+  // GSAP's browser bundle assigns window.gsap twice: wrapping again would stand a proxy in for a
+  // proxy, and the runtime would compare GSAP's children against the outer one.
+  const wrapped = new WeakSet<GsapInstance>();
   try {
     Object.defineProperty(window, "gsap", {
       configurable: true,
@@ -416,9 +452,35 @@ if (typeof window !== "undefined") {
       },
       set(g: GsapInstance): void {
         _realGsap = g;
-        if (!g || typeof g.timeline !== "function") return;
+        if (!g || typeof g.timeline !== "function" || wrapped.has(g)) return;
+        wrapped.add(g);
         const origTimeline = g.timeline.bind(g) as (params?: unknown) => GsapTimeline;
-        g.timeline = (params?: unknown): GsapTimeline => wrapTimeline(origTimeline(params));
+        g.timeline = (params?: unknown): GsapTimeline => {
+          const real = origTimeline(params);
+          return real && (typeof real === "object" || typeof real === "function")
+            ? wrapTimeline(real)
+            : real;
+        };
+        // Tween-target tracking for top-level gsap.to/from/set/fromTo calls
+        // (compositions often use `gsap.set(el, { opacity: 0 })` for initial
+        // state — the timeline proxy never sees those).
+        for (const method of ["to", "from", "set"] as const) {
+          const orig = g[method];
+          if (typeof orig !== "function") continue;
+          const bound = (orig as (...a: unknown[]) => unknown).bind(g);
+          g[method] = (...args: unknown[]): unknown => {
+            observeTweenCall(method, args);
+            return bound(...args);
+          };
+        }
+        const origFromTo = g.fromTo;
+        if (typeof origFromTo === "function") {
+          const bound = (origFromTo as (...a: unknown[]) => unknown).bind(g);
+          g.fromTo = (...args: unknown[]): unknown => {
+            observeTweenCall("fromTo", args);
+            return bound(...args);
+          };
+        }
       },
     });
   } catch {

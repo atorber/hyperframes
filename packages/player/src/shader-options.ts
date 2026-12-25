@@ -4,8 +4,18 @@
  * URLs and srcdoc HTML.
  */
 
+import {
+  carriesRuntime,
+  ensureRuntimeBeforeBodyScripts,
+  inlineRuntimeBeforeBodyScripts,
+  withBaseHref,
+} from "./runtime-in-srcdoc.js";
+import { sealedRuntimeSource } from "./sealed-runtime.js";
+import { RUNTIME_CDN_URL } from "./runtime-url.js";
+
 export const SHADER_CAPTURE_SCALE_ATTR = "shader-capture-scale";
 export const SHADER_LOADING_ATTR = "shader-loading";
+export const RUNTIME_SRC_ATTR = "runtime-src";
 const SHADER_CAPTURE_SCALE_PARAM = "__hf_shader_capture_scale";
 const SHADER_LOADING_PARAM = "__hf_shader_loading";
 
@@ -38,33 +48,40 @@ function normalizeShaderCaptureScale(value: string | null): string | null {
   return String(Math.min(1, Math.max(0.25, parsed)));
 }
 
+const SHADER_LOADING_WORDS = new Map<string, ShaderLoadingMode>([
+  ["none", "none"],
+  ["false", "none"],
+  ["0", "none"],
+  ["off", "none"],
+  ["player", "player"],
+  ["true", "player"],
+  ["1", "player"],
+  ["on", "player"],
+]);
+
 function normalizeShaderLoadingMode(value: string | null): ShaderLoadingMode {
-  if (value === null || value.trim() === "") return "composition";
-  const normalized = value.trim().toLowerCase();
-  if (
-    normalized === "none" ||
-    normalized === "false" ||
-    normalized === "0" ||
-    normalized === "off"
-  ) {
-    return "none";
-  }
-  if (
-    normalized === "player" ||
-    normalized === "true" ||
-    normalized === "1" ||
-    normalized === "on"
-  ) {
-    return "player";
-  }
-  return "composition";
+  return SHADER_LOADING_WORDS.get(value?.trim().toLowerCase() ?? "") ?? "composition";
 }
 
-function setQueryParam(params: URLSearchParams, key: string, value: string | null): void {
-  if (value === null) params.delete(key);
-  else params.set(key, value);
+/** Drop one of our own keys from raw `a=1&b=2` pairs, matched by name so that
+ *  nothing around it has to be decoded. */
+function withoutParam(pairs: string[], key: string): string[] {
+  return pairs.filter((pair) => pair !== "" && pair.split("=")[0] !== key);
 }
 
+/**
+ * The player's own params, appended to the query the composition author wrote
+ * rather than merged into a re-serialized copy of it.
+ *
+ * `new URLSearchParams(query).toString()` is a form-encoding round trip: it
+ * re-encodes the *whole* query as application/x-www-form-urlencoded, which
+ * writes every space as `+`. A composition reading its own query with
+ * `decodeURIComponent` — percent-decoding, which leaves `+` alone — cannot undo
+ * that, so a value of "Ship it today" arrived on the page as "Ship+it+today".
+ * The two codecs are not inverses, and the player has no business picking one
+ * for a query it is only passing along. The author's bytes now travel through
+ * byte-identical; only our two keys are rewritten.
+ */
 function withShaderQueryParams(
   src: string,
   scale: string | null,
@@ -76,10 +93,13 @@ function withShaderQueryParams(
   const queryIndex = beforeHash.indexOf("?");
   const path = queryIndex >= 0 ? beforeHash.slice(0, queryIndex) : beforeHash;
   const query = queryIndex >= 0 ? beforeHash.slice(queryIndex + 1) : "";
-  const params = new URLSearchParams(query);
-  setQueryParam(params, SHADER_CAPTURE_SCALE_PARAM, scale);
-  setQueryParam(params, SHADER_LOADING_PARAM, loadingMode === "composition" ? null : loadingMode);
-  const nextQuery = params.toString();
+  let pairs = withoutParam(query.split("&"), SHADER_CAPTURE_SCALE_PARAM);
+  pairs = withoutParam(pairs, SHADER_LOADING_PARAM);
+  if (scale !== null) pairs.push(`${SHADER_CAPTURE_SCALE_PARAM}=${encodeURIComponent(scale)}`);
+  if (loadingMode !== "composition") {
+    pairs.push(`${SHADER_LOADING_PARAM}=${encodeURIComponent(loadingMode)}`);
+  }
+  const nextQuery = pairs.join("&");
   return `${path}${nextQuery ? `?${nextQuery}` : ""}${hash}`;
 }
 
@@ -124,9 +144,62 @@ export function prepareSrcForElement(el: Element, src: string): string {
 }
 
 export function prepareSrcdocForElement(el: Element, srcdoc: string): string {
-  return injectShaderOptionsIntoSrcdoc(
-    srcdoc,
-    normalizeShaderCaptureScale(el.getAttribute(SHADER_CAPTURE_SCALE_ATTR)),
-    getShaderModeFromElement(el),
+  // Runtime first, and in the head: a component's inline script reads its
+  // variables while the body is parsing, long before the probe's own injection
+  // could land. See runtime-in-srcdoc.ts.
+  return ensureRuntimeBeforeBodyScripts(
+    injectShaderOptionsIntoSrcdoc(
+      srcdoc,
+      normalizeShaderCaptureScale(el.getAttribute(SHADER_CAPTURE_SCALE_ATTR)),
+      getShaderModeFromElement(el),
+    ),
+    runtimeSrcFromElement(el),
   );
+}
+
+/**
+ * `prepareSrcdocForElement` for a sealed frame, which the player cannot reach into after it loads:
+ * the runtime goes in as text, unless the embedder named its own `runtime-src`.
+ */
+export async function prepareSealedSrcdocForElement(
+  el: Element,
+  html: string,
+  base?: string,
+): Promise<string> {
+  const doc =
+    runtimeSrcFromElement(el) !== RUNTIME_CDN_URL
+      ? prepareSrcdocForElement(el, html)
+      : await withSealedRuntime(
+          injectShaderOptionsIntoSrcdoc(
+            html,
+            normalizeShaderCaptureScale(el.getAttribute(SHADER_CAPTURE_SCALE_ATTR)),
+            getShaderModeFromElement(el),
+          ),
+        );
+  return base ? withBaseHref(doc, base) : doc;
+}
+
+async function withSealedRuntime(page: string): Promise<string> {
+  return carriesRuntime(page)
+    ? page
+    : inlineRuntimeBeforeBodyScripts(page, await sealedRuntimeSource());
+}
+
+export function runtimeSrcFromElement(el: Element): string {
+  const configured = el.getAttribute(RUNTIME_SRC_ATTR)?.trim();
+  if (!configured) return RUNTIME_CDN_URL;
+  try {
+    const url = new URL(configured, document.baseURI);
+    // A srcdoc frame runs with `allow-same-origin` by default, so it inherits the embedder's
+    // origin. An unrestricted host here would therefore be arbitrary script execution in the
+    // embedding page, reachable through a prop bag since React spreads unknown props onto
+    // custom elements. Loopback and same-origin cover the local rig this exists for; a foreign
+    // origin has to be a deliberate, named opt-in rather than a scheme check falling through.
+    const okScheme = url.protocol === "http:" || url.protocol === "https:";
+    const loopback =
+      url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
+    return okScheme && (loopback || url.origin === location.origin) ? url.href : RUNTIME_CDN_URL;
+  } catch {
+    return RUNTIME_CDN_URL;
+  }
 }

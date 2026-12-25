@@ -1,21 +1,23 @@
 import { spawn } from "node:child_process";
+import { parsePort } from "./port.js";
 
 export interface OpenBrowserOptions {
   browserPath?: string;
   userDataDir?: string;
   remoteDebuggingPort?: number;
+  /**
+   * Launch the browser with --disable-gpu. For hosts where hardware
+   * acceleration crashes the graphics driver (wild report: auto-opened
+   * preview triggered NVIDIA Xid 32 resets on NixOS). Only effective with
+   * `browserPath` — the `open`-package fallback launches the system default
+   * browser with no way to pass Chromium flags.
+   */
+  disableGpu?: boolean;
 }
 
 export function parseRemoteDebuggingPort(value: string | undefined): number | undefined {
   if (value === undefined || value === "") return undefined;
-  if (!/^\d+$/.test(value)) {
-    throw new Error("--remote-debugging-port must be an integer between 1 and 65535");
-  }
-  const port = Number(value);
-  if (port < 1 || port > 65535) {
-    throw new Error("--remote-debugging-port must be an integer between 1 and 65535");
-  }
-  return port;
+  return parsePort(value, "--remote-debugging-port");
 }
 
 export interface RemoteDebuggingPortDeps {
@@ -52,6 +54,9 @@ export function buildBrowserArgs(url: string, options: OpenBrowserOptions): stri
   if (options.remoteDebuggingPort !== undefined && options.userDataDir) {
     args.push(`--remote-debugging-port=${options.remoteDebuggingPort}`);
   }
+  if (options.disableGpu) {
+    args.push("--disable-gpu");
+  }
   args.push(url);
   return args;
 }
@@ -70,6 +75,7 @@ export function openBrowser(url: string, options: OpenBrowserOptions = {}): void
     const child = spawn(options.browserPath, args, {
       detached: true,
       stdio: "ignore",
+      windowsHide: false,
     });
     child.on("error", () => {});
     child.unref();

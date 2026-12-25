@@ -4,8 +4,8 @@
  * one endpoint (`/v3/users/me`) and pulling in an OpenAPI pipeline is
  * disproportionate.
  *
- * Reads `HEYGEN_API_URL` (default `https://api.heygen.com`) so dev
- * testing is one env var away.
+ * Reads its base from `heygenApiBase()`: `HEYGEN_API_URL` (default `https://api.heygen.com`) so dev
+ * testing is one env var away, or a host app's gateway (`HEYGEN_API_BASE` with its key).
  *
  * Auth header selection:
  *   - OAuth → `Authorization: Bearer <token>`
@@ -18,13 +18,58 @@
 import { ErrApi, ErrUnauthenticated, isAuthError } from "./errors.js";
 import type { ResolvedCredential } from "./resolver.js";
 import { scrubCredentials } from "./scrub.js";
+import { explainNetworkFailure } from "../utils/networkFailure.js";
 import type { OAuthTokens } from "./store.js";
 
-const DEFAULT_BASE_URL = "https://api.heygen.com";
+export const HEYGEN_CLI_SOURCE_HEADER = "X-HeyGen-Source";
+export const HEYGEN_CLI_SOURCE = "cli";
+// Tool-attribution header identifying this CLI as the request origin. Sent on
+// every HeyGen call (both auth types) so the backend can isolate hyperframes CLI
+// usage in billing meta. Distinct from HEYGEN_CLI_SOURCE_HEADER above, which is
+// the OAuth-only cli-source header that gates the free allowance.
+export const HEYGEN_CLIENT_SOURCE_HEADER = "X-HeyGen-Client-Source";
+export const HEYGEN_CLIENT_SOURCE = "hyperframes";
+
+/** Long enough for a slow answer, short enough that an offline machine hears so within seconds. */
+export const ACCOUNT_REQUEST_TIMEOUT_MS = 15_000;
+
+const DEFAULT_API_BASE = "https://api.heygen.com";
+
+export interface ApiBase {
+  url: string;
+  /** True when `url` is a host app's gateway, not HeyGen: only the host's env key may go there. */
+  gateway: boolean;
+}
+
+const envBase = (name: string): string | undefined =>
+  process.env[name]?.trim().replace(/\/+$/, "") || undefined;
+
+function onHeygen(base: string): boolean {
+  try {
+    const host = new URL(base).hostname;
+    return host === "heygen.com" || host.endsWith(".heygen.com");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Where every HeyGen call goes. The credential resolver reads the same answer, so the key and the base always come
+ * from one source: a host app's gateway (`HEYGEN_API_BASE` off HeyGen, with the host's `HEYGEN_API_KEY` or
+ * `HYPERFRAMES_API_KEY` set) gets the host's key; otherwise `HEYGEN_API_URL` (a dev override) or HeyGen's own API.
+ * A gateway named without its key is not used: the call goes to HeyGen with the person's own sign-in.
+ */
+export function heygenApiBase(): ApiBase {
+  const media = envBase("HEYGEN_API_BASE");
+  const hostKey = !!(process.env["HEYGEN_API_KEY"] || process.env["HYPERFRAMES_API_KEY"]);
+  if (media && hostKey && !onHeygen(media)) return { url: media, gateway: true };
+  const override = envBase("HEYGEN_API_URL");
+  if (override) return { url: override, gateway: !onHeygen(override) };
+  return { url: DEFAULT_API_BASE, gateway: false };
+}
 
 export function apiBaseUrl(): string {
-  const override = process.env["HEYGEN_API_URL"];
-  return override && override.length > 0 ? override.replace(/\/+$/, "") : DEFAULT_BASE_URL;
+  return heygenApiBase().url;
 }
 
 export type BillingType = "wallet" | "subscription" | "usage_based" | string;
@@ -122,7 +167,13 @@ export class AuthClient {
     allowRefresh: boolean,
   ): Promise<UserInfo> {
     const headers = buildAuthHeaders(credential);
-    const res = await this.fetchImpl(url, { method: "GET", headers });
+    const res = await this.fetchImpl(url, {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(ACCOUNT_REQUEST_TIMEOUT_MS),
+    }).catch((error: unknown) => {
+      throw explainNetworkFailure(error, url);
+    });
 
     if (res.status === 401) {
       if (
@@ -177,9 +228,17 @@ export class AuthClient {
 
 export function buildAuthHeaders(credential: ResolvedCredential): Record<string, string> {
   if (credential.type === "oauth") {
-    return { authorization: `Bearer ${credential.access_token}` };
+    return {
+      authorization: `Bearer ${credential.access_token}`,
+      [HEYGEN_CLI_SOURCE_HEADER]: HEYGEN_CLI_SOURCE,
+      [HEYGEN_CLIENT_SOURCE_HEADER]: HEYGEN_CLIENT_SOURCE,
+    };
   }
-  return { "x-api-key": credential.key };
+  // API-key traffic keeps the normal billing path; the backend ignores the
+  // cli-source header for it, so we don't send it (avoids a contradictory
+  // "cli-source claim on an API-key request"). The tool-attribution header IS
+  // sent here — an API-key hyperframes call is still hyperframes usage.
+  return { "x-api-key": credential.key, [HEYGEN_CLIENT_SOURCE_HEADER]: HEYGEN_CLIENT_SOURCE };
 }
 
 async function safeText(res: Response): Promise<string> {

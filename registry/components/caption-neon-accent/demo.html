@@ -36,15 +36,6 @@
         background: #000000;
       }
 
-      #avatar-video {
-        position: absolute;
-        inset: 0;
-        z-index: 1;
-        width: 100%;
-        height: 100%;
-        object-fit: cover;
-      }
-
       .caption-layer {
         position: absolute;
         inset: 0;
@@ -126,16 +117,6 @@
       data-width="1920"
       data-height="1080"
     >
-      <video
-        id="avatar-video"
-        muted
-        playsinline
-        data-start="0"
-        data-duration="8"
-        data-track-index="0"
-        data-has-audio="false"
-      ></video>
-
       <div class="caption-layer" aria-hidden="true">
         <div id="caption-stage" class="safe-zone"></div>
       </div>
@@ -289,7 +270,7 @@
       }
 
       function isKeyword(text) {
-        return KEYWORDS.has(text.toLowerCase().replace(/[^a-z]/g, ""));
+        return KEYWORDS.has(text.toLowerCase().replace(/[^\p{L}]/gu, ""));
       }
 
       function assignWordColors(words, groupIndex) {
@@ -298,7 +279,7 @@
             var colorIndex = Math.floor(seededRandom(groupIndex * 23 + 7) * ACCENT_COLORS.length);
             return ACCENT_COLORS[colorIndex];
           }
-          var clean = word.text.toLowerCase().replace(/[^a-z']/g, "");
+          var clean = word.text.toLowerCase().replace(/[^\p{L}']/gu, "");
           if (TRANSITION_WORDS.has(clean)) return PRIMARY_COLOR;
           var rand = seededRandom(groupIndex * 7 + words.indexOf(word));
           if (rand > 0.6) {

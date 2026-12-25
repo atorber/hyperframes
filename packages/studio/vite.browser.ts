@@ -1,65 +1,79 @@
 // Shared Puppeteer browser management and thumbnail generation for Studio dev server.
 
-import { existsSync } from "node:fs";
-import { createHash } from "node:crypto";
 import {
-  createStudioDevRenderBodyScripts,
-  readStudioDevManualEditManifestContent,
-  readStudioDevMotionManifestContent,
-} from "./vite.studioMotion";
+  getElementScreenshotClip,
+  grantCaptureLoads,
+  thumbnailDeviceScaleFactor,
+  thumbnailLoadLimitMs,
+  thumbnailSeekReadyInBrowser,
+  type ScreenshotClip,
+} from "@hyperframes/studio-server";
+import { createStudioDevRenderBodyScripts } from "./vite.studioMotion";
+import { browserVersion, findSystemChrome } from "./vite.chrome";
 import { seekThumbnailPreview } from "./vite.thumbnail";
 
-// ── Shared Puppeteer browser ─────────────────────────────────────────────────
+export { browserVersion, findSystemChrome };
 
-let _browser: import("puppeteer-core").Browser | null = null;
-let _browserLaunchPromise: Promise<import("puppeteer-core").Browser> | null = null;
+let browser: import("puppeteer-core").Browser | null = null;
+let browserLaunch: Promise<import("puppeteer-core").Browser | null> | null = null;
+let describeBrowser = () => "unknown browser";
 
-const CHROME_PATHS = [
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  "/usr/bin/google-chrome",
-  "/usr/bin/chromium-browser",
-];
+/** Reading the version blocks the server (a PowerShell start on Windows), so only a failure's wording pays for it. */
+function versionWhenAsked(executable: string): () => string {
+  let description: string | undefined;
+  return () =>
+    (description ??= `${executable}, ${browserVersion(executable) ?? "unknown version"}`);
+}
 
 async function getSharedBrowser(): Promise<import("puppeteer-core").Browser | null> {
-  if (_browser?.connected) return _browser;
-  if (_browserLaunchPromise) return _browserLaunchPromise;
-  _browserLaunchPromise = (async () => {
+  if (browser?.connected) return browser;
+  if (browserLaunch) return browserLaunch;
+  const launch = (async () => {
     const puppeteer = await import("puppeteer-core");
-    const executablePath = CHROME_PATHS.find((p) => existsSync(p));
+    const executablePath = findSystemChrome();
     if (!executablePath) return null;
-    _browser = await puppeteer.default.launch({
-      headless: true,
-      executablePath,
-      args: [
-        "--no-sandbox",
-        "--disable-dev-shm-usage",
-        "--enable-webgl",
-        "--ignore-gpu-blocklist",
-        "--use-gl=angle",
-        "--use-angle=swiftshader",
-        "--enable-unsafe-swiftshader",
-      ],
-    });
-    _browserLaunchPromise = null;
-    return _browser;
+    describeBrowser = versionWhenAsked(executablePath);
+    try {
+      browser = await puppeteer.default.launch({
+        headless: true,
+        // Over a pipe, Chrome exits with this process however it dies; over a websocket it outlived a killed server.
+        pipe: true,
+        executablePath,
+        args: [
+          "--no-sandbox",
+          "--disable-dev-shm-usage",
+          "--enable-webgl",
+          "--ignore-gpu-blocklist",
+          "--use-gl=angle",
+          "--use-angle=swiftshader",
+          "--enable-unsafe-swiftshader",
+        ],
+      });
+    } catch (error) {
+      console.warn(
+        `[Studio] Thumbnail browser launch failed (${describeBrowser()}):`,
+        error instanceof Error ? error.message : error,
+      );
+      throw error;
+    }
+    return browser;
   })();
-  return _browserLaunchPromise;
+  browserLaunch = launch;
+  try {
+    return await launch;
+  } finally {
+    if (browserLaunch === launch) browserLaunch = null;
+  }
 }
 
-/** The system Chrome executable path (undefined if not found). */
-export function findSystemChrome(): string | undefined {
-  return CHROME_PATHS.find((p) => existsSync(p));
-}
-
-// In-flight thumbnail dedup
-const _thumbnailInflight = new Map<string, Promise<Buffer>>();
-const THUMBNAIL_CACHE_VERSION = "v4";
-
-interface ScreenshotClip {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
+/** Closes the shared Chrome, or the one still launching; the next thumbnail starts a new one. */
+export async function closeSharedBrowser(): Promise<void> {
+  const launching = browserLaunch;
+  const open = browser;
+  browser = null;
+  browserLaunch = null;
+  const started = open ?? (await launching?.catch(() => null));
+  await started?.close().catch(() => started.process()?.kill("SIGKILL"));
 }
 
 async function applyStudioRenderBodyScriptsToThumbnailPage(
@@ -67,12 +81,8 @@ async function applyStudioRenderBodyScriptsToThumbnailPage(
   projectDir: string,
   activeCompositionPath: string,
 ): Promise<void> {
-  const scripts = createStudioDevRenderBodyScripts(projectDir, {
-    activeCompositionPath,
-  });
-  for (const script of scripts) {
-    await page.addScriptTag({ content: script });
-  }
+  const scripts = createStudioDevRenderBodyScripts(projectDir, { activeCompositionPath });
+  for (const script of scripts) await page.addScriptTag({ content: script });
 }
 
 async function reapplyStudioRenderBodyScriptsToThumbnailPage(
@@ -83,12 +93,8 @@ async function reapplyStudioRenderBodyScriptsToThumbnailPage(
       __hfStudioManualEditsApply?: () => number;
       __hfStudioMotionApply?: () => number;
     };
-    if (typeof runtimeWindow.__hfStudioManualEditsApply === "function") {
-      runtimeWindow.__hfStudioManualEditsApply();
-    }
-    if (typeof runtimeWindow.__hfStudioMotionApply === "function") {
-      runtimeWindow.__hfStudioMotionApply();
-    }
+    runtimeWindow.__hfStudioManualEditsApply?.();
+    runtimeWindow.__hfStudioMotionApply?.();
   });
 }
 
@@ -99,104 +105,83 @@ export interface GenerateThumbnailOptions {
   previewUrl: string;
   width: number;
   height: number;
-  format: "jpeg" | "png";
+  outputWidth: number;
+  outputHeight: number;
+  format?: "jpeg" | "png";
   selector?: string;
   selectorIndex?: number;
+  signal: AbortSignal;
+}
+
+async function prepareThumbnailPage(
+  page: import("puppeteer-core").Page,
+  opts: GenerateThumbnailOptions,
+): Promise<void> {
+  await page.setViewport({
+    width: opts.width,
+    height: opts.height,
+    deviceScaleFactor: thumbnailDeviceScaleFactor(opts),
+  });
+  await grantCaptureLoads(await page.createCDPSession(), opts.previewUrl);
+  await page.goto(opts.previewUrl, {
+    waitUntil: "domcontentloaded",
+    timeout: thumbnailLoadLimitMs(),
+  });
+  await page.evaluate(() => {
+    document.documentElement.style.background = "#1c2028";
+    document.body.style.background = "#1c2028";
+    document.body.style.margin = "0";
+    document.body.style.overflow = "hidden";
+  });
+  await page.waitForFunction(thumbnailSeekReadyInBrowser, { timeout: 5000 }).catch(() => {});
+  await seekThumbnailPreview(page, opts.seekTime);
+  await page.evaluate("window.__hfWaitForSeekCompletion?.()");
+  await applyStudioRenderBodyScriptsToThumbnailPage(page, opts.project.dir, opts.compPath);
+  await page.evaluate("document.fonts?.ready");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await reapplyStudioRenderBodyScriptsToThumbnailPage(page);
+}
+
+async function captureThumbnail(
+  page: import("puppeteer-core").Page,
+  format: GenerateThumbnailOptions["format"],
+  clip: ScreenshotClip | undefined,
+): Promise<Buffer> {
+  const clipOption = clip ? { clip } : {};
+  const screenshot = await page.screenshot(
+    format === "png"
+      ? { type: "png", ...clipOption }
+      : { type: "jpeg", quality: 75, ...clipOption },
+  );
+  return Buffer.from(screenshot);
 }
 
 export async function generateThumbnail(opts: GenerateThumbnailOptions): Promise<Buffer | null> {
-  const selectorKey = opts.selector
-    ? `_${opts.selector.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 80)}_${opts.selectorIndex ?? 0}`
-    : "";
-  const manualManifestContent = readStudioDevManualEditManifestContent(opts.project.dir);
-  const manualManifestKey = manualManifestContent.trim()
-    ? `_${createHash("sha1").update(manualManifestContent).digest("hex").slice(0, 16)}`
-    : "";
-  const motionManifestContent = readStudioDevMotionManifestContent(opts.project.dir);
-  const motionManifestKey = motionManifestContent.trim()
-    ? `_${createHash("sha1").update(motionManifestContent).digest("hex").slice(0, 16)}`
-    : "";
-  const cacheKey = `${THUMBNAIL_CACHE_VERSION}${manualManifestKey}${motionManifestKey}_${opts.compPath.replace(/\//g, "_")}_${opts.seekTime.toFixed(2)}${selectorKey}.${opts.format === "png" ? "png" : "jpg"}`;
-
-  let bufferPromise = _thumbnailInflight.get(cacheKey);
-  if (!bufferPromise) {
-    bufferPromise = (async () => {
-      const browser = await getSharedBrowser();
-      if (!browser) return null;
-      let page: Awaited<ReturnType<typeof browser.newPage>> | null = null;
-      try {
-        page = await browser.newPage();
-        await page.setViewport({
-          width: opts.width,
-          height: opts.height,
-          deviceScaleFactor: opts.format === "png" ? 1 : 0.5,
-        });
-        await page.goto(opts.previewUrl, { waitUntil: "domcontentloaded", timeout: 10000 });
-        await page.evaluate(() => {
-          document.documentElement.style.background = "#1c2028";
-          document.body.style.background = "#1c2028";
-          document.body.style.margin = "0";
-          document.body.style.overflow = "hidden";
-        });
-        await page
-          .waitForFunction(`!!(window.__timelines && Object.keys(window.__timelines).length > 0)`, {
-            timeout: 5000,
-          })
-          .catch(() => {});
-        await seekThumbnailPreview(page, opts.seekTime);
-        await applyStudioRenderBodyScriptsToThumbnailPage(page, opts.project.dir, opts.compPath);
-        await page.evaluate("document.fonts?.ready");
-        await new Promise((r) => setTimeout(r, 200));
-        await reapplyStudioRenderBodyScriptsToThumbnailPage(page);
-        let clip: ScreenshotClip | undefined;
-        if (opts.selector) {
-          clip = await page.evaluate(
-            (selector: string, selectorIndex: number | undefined) => {
-              const matches = Array.from(document.querySelectorAll(selector)).filter(
-                (el): el is HTMLElement => el instanceof HTMLElement,
-              );
-              const safeIndex = Math.max(
-                0,
-                Math.min(matches.length - 1, Math.floor(selectorIndex ?? 0)),
-              );
-              const el = matches[safeIndex] ?? null;
-              if (!(el instanceof HTMLElement)) return undefined;
-              const rect = el.getBoundingClientRect();
-              if (rect.width < 4 || rect.height < 4) return undefined;
-              const pad = 8;
-              const x = Math.max(0, rect.left - pad);
-              const y = Math.max(0, rect.top - pad);
-              const maxWidth = window.innerWidth - x;
-              const maxHeight = window.innerHeight - y;
-              return {
-                x,
-                y,
-                width: Math.max(1, Math.min(rect.width + pad * 2, maxWidth)),
-                height: Math.max(1, Math.min(rect.height + pad * 2, maxHeight)),
-              };
-            },
-            opts.selector,
-            opts.selectorIndex,
-          );
-        }
-        const buf = await page.screenshot(
-          opts.format === "png"
-            ? { type: "png", ...(clip ? { clip } : {}) }
-            : { type: "jpeg", quality: 75, ...(clip ? { clip } : {}) },
-        );
-        await page.close();
-        return buf as Buffer;
-      } catch (err) {
-        if (page) await page.close().catch(() => {});
-        console.warn(
-          "[Studio] Thumbnail generation failed:",
-          err instanceof Error ? err.message : err,
-        );
-        return null;
-      }
-    })();
-    _thumbnailInflight.set(cacheKey, bufferPromise);
-    bufferPromise.finally(() => _thumbnailInflight.delete(cacheKey));
+  if (opts.signal.aborted) return null;
+  let page: import("puppeteer-core").Page | null = null;
+  const closePage = () => void page?.close().catch(() => {});
+  opts.signal.addEventListener("abort", closePage, { once: true });
+  try {
+    const sharedBrowser = await getSharedBrowser();
+    if (!sharedBrowser || opts.signal.aborted) return null;
+    page = await sharedBrowser.newPage();
+    if (opts.signal.aborted) return null;
+    await prepareThumbnailPage(page, opts);
+    const clip = opts.selector
+      ? await page.evaluate(getElementScreenshotClip, opts.selector, opts.selectorIndex)
+      : undefined;
+    if (opts.signal.aborted) return null;
+    return await captureThumbnail(page, opts.format, clip);
+  } catch (error) {
+    if (!opts.signal.aborted) {
+      console.warn(
+        `[Studio] Thumbnail generation failed (${describeBrowser()}):`,
+        error instanceof Error ? error.message : error,
+      );
+    }
+    return null;
+  } finally {
+    opts.signal.removeEventListener("abort", closePage);
+    await page?.close().catch(() => {});
   }
-  return bufferPromise;
 }

@@ -1,3 +1,4 @@
+import { failCommand } from "../../utils/commandResult.js";
 /**
  * `hyperframes auth refresh` — force-refresh the OAuth access_token
  * using the stored refresh_token.
@@ -7,7 +8,8 @@
  * job. Status's 401-retry path already does this automatically.
  */
 
-import { defineCommand } from "citty";
+import { terminalLines } from "@hyperframes/core";
+import { defineCommand } from "../../utils/defineCommand.js";
 import {
   assertOAuthConfiguredOrExit,
   isAuthError,
@@ -26,7 +28,7 @@ export default defineCommand({
     const { credentials, source } = await readStore();
     if (source === "absent" || !credentials.oauth?.refresh_token) {
       console.error(c.warn("No OAuth refresh token to use. Run `hyperframes auth login` first."));
-      process.exit(1);
+      failCommand();
     }
 
     try {
@@ -38,9 +40,9 @@ export default defineCommand({
       console.log(c.success("✓ Refreshed OAuth access token."));
     } catch (err) {
       if (isAuthError(err) && err.code === "REFRESH_FAILED") {
-        console.error(c.error(err.message));
-        if (err.hint) console.error(c.dim(err.hint));
-        process.exit(1);
+        console.error(c.error(terminalLines(err.message)));
+        if (err.hint) console.error(c.dim(terminalLines(err.hint)));
+        failCommand();
       }
       throw err;
     }

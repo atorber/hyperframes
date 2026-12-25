@@ -8,29 +8,20 @@
  *   HyperFramesElement is the editing view (ALL editable elements, with raw attrs).
  */
 
-import { parseHTML } from "linkedom";
-import { ensureHfIds, isCompositionTemplate } from "@hyperframes/parsers/hf-ids";
+import { parseHTMLContent } from "@hyperframes/core/compiler/html-document";
+import { readClipTiming } from "@hyperframes/core/composition-contract";
+import { EXCLUDED_TAGS, ensureHfIds, isCompositionTemplate } from "@hyperframes/parsers/hf-ids";
 import { parseGsapScriptAcornForWrite } from "@hyperframes/core/gsap-parser-acorn";
 import {
   findRoot,
   getElementStyles,
+  getGsapScripts,
+  gsapScriptFor,
   getOwnText,
   isNewHostBoundary,
   querySelectorAllDeep,
 } from "./engine/model.js";
 import type { HyperFramesElement, SdkDocument } from "./types.js";
-
-// Tags that carry no editable content and must not enter the element tree.
-const EXCLUDED_TAGS = new Set([
-  "script",
-  "style",
-  "template",
-  "meta",
-  "link",
-  "noscript",
-  "base",
-  "head",
-]);
 
 // Snapshot text is TRIMMED for display (markup indentation produces noisy
 // whitespace text nodes). The raw text target is shared with setText so shadow
@@ -52,7 +43,9 @@ function parseLocatedCached(script: string): Array<{ id: string; selector: strin
   if (gsapLocatedCacheKey === script) return gsapLocatedCacheVal;
   const parsed = parseGsapScriptAcornForWrite(script);
   gsapLocatedCacheVal = parsed
-    ? parsed.located.map(({ id, animation }) => ({ id, selector: animation.targetSelector }))
+    ? parsed.located.flatMap(({ id, sharedIds, animation }) =>
+        (sharedIds ?? [id]).map((listed) => ({ id: listed, selector: animation.targetSelector })),
+      )
     : [];
   gsapLocatedCacheKey = script;
   return gsapLocatedCacheVal;
@@ -67,25 +60,36 @@ function parseLocatedCached(script: string): Array<{ id: string; selector: strin
  */
 function buildAnimationIdMap(document: Document): Map<string, string[]> {
   const map = new Map<string, string[]>();
-  const script = extractGsapScript(document);
-  if (!script) return map;
-  for (const { id, selector } of parseLocatedCached(script)) {
-    if (!selector) continue;
-    let matches: Element[] = [];
-    try {
-      matches = querySelectorAllDeep(document, selector);
-    } catch {
-      continue; // selector not valid for querySelectorAll — skip
-    }
-    for (const el of matches) {
-      const hfId = el.getAttribute("data-hf-id");
-      if (!hfId) continue;
-      const list = map.get(hfId);
-      if (list) list.push(id);
-      else map.set(hfId, [id]);
+  for (const script of getGsapScripts(document)) {
+    for (const { id, selector } of parseLocatedCached(script)) {
+      appendAnimationIdsForSelector(map, document, id, selector);
     }
   }
   return map;
+}
+
+function appendAnimationIdsForSelector(
+  map: Map<string, string[]>,
+  document: Document,
+  animationId: string,
+  selector: string,
+): void {
+  if (!selector) return;
+
+  let matches: Element[];
+  try {
+    matches = querySelectorAllDeep(document, selector);
+  } catch {
+    return; // selector not valid for querySelectorAll — skip
+  }
+
+  for (const el of matches) {
+    const hfId = el.getAttribute("data-hf-id");
+    if (!hfId) continue;
+    const list = map.get(hfId);
+    if (list) list.push(animationId);
+    else map.set(hfId, [animationId]);
+  }
 }
 
 /**
@@ -138,7 +142,8 @@ function buildElement(
   animationIdsByHfId: Map<string, string[]>,
 ): HyperFramesElement | null {
   const tag = el.tagName.toLowerCase();
-  if (EXCLUDED_TAGS.has(tag)) return null;
+  // `head` holds no content but isn't a text-edit target the shared set has to refuse, so only the tree leaves it out.
+  if (EXCLUDED_TAGS.has(tag) || tag === "head") return null;
 
   const id = el.getAttribute("data-hf-id") ?? "";
   if (!id) return null; // should never happen after ensureHfIds, but guard defensively
@@ -170,12 +175,10 @@ function buildElement(
   }
 
   const startAttr = el.getAttribute("data-start");
-  const endAttr = el.getAttribute("data-end");
   const trackAttr = el.getAttribute("data-track-index");
 
   const start = startAttr !== null ? parseFloat(startAttr) : null;
-  const duration =
-    start !== null && endAttr !== null ? Math.max(0, parseFloat(endAttr) - start) : null;
+  const duration = start !== null ? readClipTiming(el).duration : null;
   const trackIndex = trackAttr !== null ? parseInt(trackAttr, 10) : null;
 
   const children = buildChildren(el, childPrefix, animationIdsByHfId);
@@ -198,16 +201,7 @@ function buildElement(
 
 // fallow-ignore-next-line complexity
 function extractGsapScript(doc: Document): string | null {
-  // GSAP script is the first <script> tag whose text references gsap. Marker
-  // set must match studio sdkShadow.ts isGsapScriptBody so both pick the same
-  // script from a given composition.
-  for (const script of Array.from(doc.querySelectorAll("script"))) {
-    const text = script.textContent ?? "";
-    if (text.includes("gsap") || text.includes("__timelines") || text.includes("ScrollTrigger")) {
-      return text;
-    }
-  }
-  return null;
+  return gsapScriptFor(doc, null).text;
 }
 
 function extractStyles(doc: Document): string | null {
@@ -258,11 +252,7 @@ export function buildRoots(document: Document): HyperFramesElement[] {
 export function buildDocument(html: string): SdkDocument {
   const stamped = ensureHfIds(html);
 
-  const hasShell = /<!doctype|<html[\s>]/i.test(stamped);
-  const wrapped = !hasShell;
-  const { document } = wrapped
-    ? parseHTML(`<!DOCTYPE html><html><head></head><body>${stamped}</body></html>`)
-    : parseHTML(stamped);
+  const document = parseHTMLContent(stamped);
 
   const dims = extractDimensions(document);
 

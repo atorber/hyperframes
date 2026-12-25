@@ -15,9 +15,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { App, Stack } from "aws-cdk-lib";
 import { Template } from "aws-cdk-lib/assertions";
+import { CONTENT_STORE_PREFIX, CONTENT_STORE_RETENTION_DAYS } from "../contentStore.js";
 import { HyperframesRenderStack } from "./HyperframesRenderStack.js";
 
-// CDK synth is slow on cold start (~5-8s on the slowest CI runner). The
+// CDK synth is slow on cold start and reached 32s under full-workspace CI
+// contention. The
 // default bun:test 5s timeout trips the first `it()` that calls it. Cache
 // the default-args synth in `beforeAll` so each test is pure assertions.
 // Tests that need non-default props still synth on demand and bump their
@@ -60,7 +62,7 @@ describe("HyperframesRenderStack — contract", () => {
     });
   });
 
-  it("provisions exactly one S3 bucket with PublicAccessBlockConfiguration and a 7-day intermediates lifecycle", () => {
+  it("provisions exactly one S3 bucket with PublicAccessBlockConfiguration and a 7-day intermediates and 30-day shared content lifecycle", () => {
     const t = DEFAULT_TEMPLATE;
     t.resourceCountIs("AWS::S3::Bucket", 1);
     t.hasResourceProperties("AWS::S3::Bucket", {
@@ -77,6 +79,12 @@ describe("HyperframesRenderStack — contract", () => {
             Status: "Enabled",
             Prefix: "renders/",
             ExpirationInDays: 7,
+          },
+          {
+            Id: "ExpireSharedContent",
+            Status: "Enabled",
+            Prefix: `${CONTENT_STORE_PREFIX}/`,
+            ExpirationInDays: CONTENT_STORE_RETENTION_DAYS,
           },
         ],
       },
@@ -129,9 +137,11 @@ describe("HyperframesRenderStack — contract", () => {
       projectName: "demo",
     });
     const t = Template.fromStack(stack);
-    t.hasResourceProperties("AWS::Lambda::Function", { FunctionName: "demo-render" });
+    t.hasResourceProperties("AWS::Lambda::Function", {
+      FunctionName: "demo-render",
+    });
     t.hasResourceProperties("AWS::StepFunctions::StateMachine", {
       StateMachineName: "demo-render",
     });
-  }, 30000);
+  }, 60000);
 });

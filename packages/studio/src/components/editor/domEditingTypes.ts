@@ -1,5 +1,6 @@
 import type { PatchTarget } from "../../utils/sourcePatcher";
 import type { GsapAnimation } from "@hyperframes/parsers/gsap-parser";
+import type { EditingElementHandle, LayerKind } from "@hyperframes/core/runtime/editing-port";
 
 export const CURATED_STYLE_PROPERTIES = [
   "position",
@@ -50,6 +51,9 @@ export const CURATED_STYLE_PROPERTIES = [
 export interface DomEditCapabilities {
   canSelect: boolean;
   canEditStyles: boolean;
+  /** Can take a non-destructive `clip-path: inset()` crop — broader than
+   *  canEditStyles (a sub-composition host is croppable from the parent view). */
+  canCrop: boolean;
   /** Directly editable authored left/top style fields. Canvas drag uses manual edits instead. */
   canMove: boolean;
   /** Directly editable authored width/height style fields. Canvas resize uses manual edits instead. */
@@ -58,6 +62,7 @@ export interface DomEditCapabilities {
   canApplyManualSize: boolean;
   canApplyManualRotation: boolean;
   reasonIfDisabled?: string;
+  commitCheckPending?: boolean;
 }
 
 export interface DomEditTextField {
@@ -70,10 +75,16 @@ export interface DomEditTextField {
   computedStyles: Record<string, string>;
   source: "self" | "child" | "text-node";
   sourceChildIndex?: number;
+  spaceBefore?: string;
 }
 
 export interface DomEditSelection extends PatchTarget {
   element: HTMLElement;
+  handle?: EditingElementHandle;
+  layout?: { width: number; height: number };
+  textMarkup?: boolean;
+  hasAudio?: boolean;
+  src?: string | null;
   label: string;
   tagName: string;
   sourceFile: string;
@@ -88,6 +99,7 @@ export interface DomEditSelection extends PatchTarget {
   computedStyles: Record<string, string>;
   textFields: DomEditTextField[];
   capabilities: DomEditCapabilities;
+  existsInSource?: boolean;
   gsapAnimations?: GsapAnimation[];
 }
 
@@ -103,6 +115,12 @@ export interface DomEditLayerItem {
   selector?: string;
   selectorIndex?: number;
   sourceFile: string;
+  preview?: {
+    handle: string;
+    zIndex: number;
+    kind: LayerKind;
+    dataAttributes: Record<string, string>;
+  };
 }
 
 export interface DomEditContextOptions {

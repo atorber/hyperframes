@@ -3,7 +3,10 @@ title: "@hyperframes/parsers"
 description: "The GSAP + HTML parser/writer suite — standalone, zero @hyperframes/* dependencies."
 ---
 
-The parsers package is the standalone foundation extracted from core. It owns the GSAP animation parser/writer (recast **and** acorn implementations), the HTML composition parser, hf-id stamping, and spring-ease generation. It has **no `@hyperframes/*` dependencies**, so it's the base every other package builds on.
+The parsers package owns the GSAP animation parser/writer, HTML composition
+parser, hf-id stamping, and spring-ease generation. It has no
+`@hyperframes/*` runtime dependencies, so it can be used without the rest of
+the framework.
 
 ```bash
 npm install @hyperframes/parsers
@@ -39,7 +42,8 @@ npm install @hyperframes/parsers
 | `@hyperframes/parsers/sub-composition-validity` | Sub-composition validation utilities |
 
 <Info>
-  The package ships subpath entries so consumers tree-shake to what they use — importing `@hyperframes/parsers/hf-ids` (a couple KB) does **not** pull in the GSAP AST machinery (recast/babel/acorn).
+  The package ships focused subpath entries. Import
+  `@hyperframes/parsers/hf-ids` when you do not need the GSAP AST machinery.
 </Info>
 
 ## HTML Parsing
@@ -80,6 +84,14 @@ const added = addElementToHtml(html, newElement);
 const cleaned = removeElementFromHtml(html, 'el-1');
 ```
 
+## Slideshow manifests
+
+Read a deck's JSON island with `parseSlideshowManifest` from
+`@hyperframes/parsers/slideshow`. It returns `null` when no island is found
+and throws when the island contains invalid JSON or an invalid manifest.
+The island's closing tag accepts HTML whitespace before `>`, such as
+`</script >` or a line break before the bracket.
+
 ## GSAP Script Parsing
 
 The acorn parser/writer is the primary path (browser-safe). Parse a timeline script, mutate it, and serialize it back without losing surrounding code:
@@ -104,6 +116,20 @@ const parsed: ParsedGsap = parseGsapScriptAcorn(scriptContent);
 const next = updateAnimationInScript(scriptContent, animationId, { duration: 2 });
 ```
 
+Simple-array keyframes distribute each property's values across the full tween,
+even when the arrays have different lengths. For example,
+`keyframes: { x: [0, 100, 200], opacity: [0, 1] }` places `x: 100` at 50%
+and `opacity: 1` at 100%. Unrolling a helper into editable tweens keeps those
+positions.
+
+Unrolling (`unrollComputedTimeline`, behind Studio's "Unroll to edit") leaves a
+helper call or loop as authored when one of its tweens keeps a value as source
+that reads the helper's or loop's own variable, such as `repeat` after
+`const repeat = n - 1`, or `this` or `arguments`. A literal tween at the top
+level cannot see that variable, so rewriting the call would save a script that
+throws. A value's own parameters (`stagger: (i) => i * 0.1`) and top-level
+variables don't count, so those calls still unroll.
+
 High-level serialize / validate / keyframe-conversion helpers are on the main entry:
 
 ```typescript
@@ -115,6 +141,15 @@ import {
   gsapAnimationsToKeyframes,
 } from '@hyperframes/parsers';
 ```
+
+A `motionPath.path` is read only when every point is a plain `{ x, y }` object
+with numbers the parser can resolve. A path holding any other point (an
+identifier such as `ending`, a spread, a computed key, a key other than `x`
+and `y`, or a runtime value) is reported with `hasUnresolvedKeyframes` and no
+`arcPath`, and the motion-path writers leave it as written: they rebuild the
+whole path, so a partial read would drop that point. That includes a path of
+`{ left, top }` points, so the tween's property and keyframe writers refuse it
+too.
 
 ### GSAP Constants
 
@@ -144,7 +179,7 @@ const withIds = ensureHfIds(htmlString);
 import { generateSpringEaseData, SPRING_PRESETS } from '@hyperframes/parsers/spring-ease';
 ```
 
-## Related Packages
+## Related topics
 
 <CardGroup cols={2}>
   <Card title="@hyperframes/core" icon="cube" href="/packages/core">

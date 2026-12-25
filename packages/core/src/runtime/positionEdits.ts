@@ -25,6 +25,7 @@
  */
 
 import { emitAnalyticsEvent } from "./analytics";
+import { isStylableElement, type StylableElement } from "./domRealm";
 
 export const EDIT_BASE_X_ATTR = "data-hf-edit-base-x";
 export const EDIT_BASE_Y_ATTR = "data-hf-edit-base-y";
@@ -36,7 +37,7 @@ const num = (value: string | null): number => {
 };
 
 /** Split "10px 20px" / "calc(1px + 2px) 3px" on top-level whitespace only. */
-const splitTopLevelWhitespace = (value: string): string[] => {
+export const splitTopLevelWhitespace = (value: string): string[] => {
   const parts: string[] = [];
   let depth = 0;
   let current = "";
@@ -77,10 +78,10 @@ export const composeTranslate = (original: string, x: string, y: string): string
  * the edit translate is written. GSAP folds a CSS `translate` it sees at an
  * element's first parse into its cached transform (losing it per-axis on
  * absolute tweens); once the cache exists, later tweens and positioned set()s
- * reuse it and never read the translate again. gsap.getProperty parses
- * without mutating the element. Best-effort — absent or failing GSAP is fine.
+ * reuse it and never read the translate again. The parse also writes the
+ * folded transform onto the element. Best-effort — absent or failing GSAP is fine.
  */
-const primeGsapTransformCache = (el: HTMLElement): void => {
+const primeGsapTransformCache = (el: StylableElement): void => {
   try {
     const view = el.ownerDocument.defaultView as
       | (Window & { gsap?: { getProperty?: (t: Element, p: string) => unknown } })
@@ -92,7 +93,7 @@ const primeGsapTransformCache = (el: HTMLElement): void => {
 };
 
 /** The element's effective translate: inline if set, computed otherwise ("" = none). */
-export const readCurrentTranslate = (el: HTMLElement): string => {
+export const readCurrentTranslate = (el: StylableElement): string => {
   const inline = el.style.getPropertyValue("translate").trim();
   if (inline) return inline === "none" ? "" : inline;
   try {
@@ -112,7 +113,12 @@ export const readCurrentTranslate = (el: HTMLElement): string => {
  * it then would DOUBLE the offset on every axis the tween doesn't animate, so
  * the non-forced path skips instead (degrading to the documented fold-loss).
  */
-const lastAppliedTranslate = new WeakMap<HTMLElement, string>();
+const lastAppliedTranslate = new WeakMap<StylableElement, string>();
+
+/** For an element whose inline style was reset: its next application runs as the first did. */
+export function forgetPositionEdit(el: StylableElement): void {
+  lastAppliedTranslate.delete(el);
+}
 
 /**
  * Apply one element's position edit. Idempotent — the pre-edit translate is
@@ -124,7 +130,7 @@ const lastAppliedTranslate = new WeakMap<HTMLElement, string>();
  * externally — used by editor commits, where the current inline translate is
  * the draft-composed one and must be overwritten.
  */
-export function applyPositionEditToElement(el: HTMLElement, opts?: { force?: boolean }): void {
+export function applyPositionEditToElement(el: StylableElement, opts?: { force?: boolean }): void {
   const previous = lastAppliedTranslate.get(el);
   if (
     !opts?.force &&
@@ -153,15 +159,176 @@ export function applyPositionEditToElement(el: HTMLElement, opts?: { force?: boo
 /**
  * Apply all pending position edits in the document. Returns the number of
  * elements updated.
+ *
+ * Runs the RESET path first: an element still carrying the captured pre-edit
+ * translate marker (EDIT_ORIGINAL_TRANSLATE_ATTR) but NO base attrs had its
+ * edit undone — the attrs were removed, so it no longer matches the apply
+ * selector, and the inline translate written by an earlier application would
+ * stay orphaned (the element visually displaced after its edit was reverted).
+ * Restore the captured translate and clear the marker so a later redo
+ * re-captures a clean baseline.
+ *
+ * `force` forwards to applyPositionEditToElement: re-apply even when the
+ * previously written translate was clobbered externally. Hosts replaying
+ * undo/redo should force — after a reset the fold-guard's bookkeeping no
+ * longer matches and the non-forced path would silently skip the redo.
  */
-export function applyPositionEdits(doc: Document): number {
+export function applyPositionEdits(doc: Document, opts?: { force?: boolean }): number {
+  // `isStylableElement` covers HTML **and** SVG (SVG `<text>`/shapes are positioned via the same
+  // CSS `translate` longhand; an HTML-only check silently dropped every SVG move), and it is
+  // realm-independent, which this needs to be twice over: `doc` is frequently an iframe's document
+  // (the SDK's edit preview, a host embedding a composition), AND its elements are not necessarily
+  // from that iframe's realm either — see domRealm.ts.
+  const orphaned = doc.querySelectorAll(
+    `[${EDIT_ORIGINAL_TRANSLATE_ATTR}]:not([${EDIT_BASE_X_ATTR}]):not([${EDIT_BASE_Y_ATTR}])`,
+  );
+  for (let i = 0; i < orphaned.length; i++) {
+    const el = orphaned[i];
+    if (el === undefined || !isStylableElement(el)) continue;
+    const original = el.getAttribute(EDIT_ORIGINAL_TRANSLATE_ATTR) ?? "";
+    if (original === "") {
+      el.style.removeProperty("translate");
+    } else {
+      el.style.setProperty("translate", original);
+    }
+    el.removeAttribute(EDIT_ORIGINAL_TRANSLATE_ATTR);
+    lastAppliedTranslate.delete(el);
+  }
+
   const marked = doc.querySelectorAll(`[${EDIT_BASE_X_ATTR}], [${EDIT_BASE_Y_ATTR}]`);
   let applied = 0;
   for (let i = 0; i < marked.length; i++) {
     const el = marked[i];
-    if (!(el instanceof HTMLElement)) continue;
-    applyPositionEditToElement(el);
+    if (el === undefined || !isStylableElement(el)) continue;
+    applyPositionEditToElement(el, opts);
     applied += 1;
   }
   return applied;
+}
+
+const SEEK_REAPPLY_WRAPPED = "__hfPositionEditsSeekReapplyWrapped";
+type SeekFunction = (...args: unknown[]) => unknown;
+const wrappedSeekFunctions = new WeakSet<SeekFunction>();
+const observedSeekProperties = new WeakMap<object, Set<string>>();
+const observedGlobalProperties = new WeakMap<object, Set<string>>();
+
+type SeekWindow = Window &
+  typeof globalThis & {
+    __hf?: { seek?: (...args: unknown[]) => unknown };
+    __player?: { renderSeek?: (...args: unknown[]) => unknown };
+  };
+
+/** Reapply SDK position edits after every render seek, including late-bound seeks. */
+export function installPositionEditsSeekReapply(win: Window & typeof globalThis): void {
+  const target = win as SeekWindow;
+  const reapply = (): void => {
+    try {
+      applyPositionEdits(target.document);
+    } catch {
+      // A position edit must never break the render seek path.
+    }
+  };
+
+  const isWrapped = (fn: unknown): fn is SeekFunction =>
+    typeof fn === "function" &&
+    (wrappedSeekFunctions.has(fn as SeekFunction) ||
+      Boolean((fn as { [SEEK_REAPPLY_WRAPPED]?: boolean })[SEEK_REAPPLY_WRAPPED]));
+
+  const markWrapped = (fn: SeekFunction): void => {
+    wrappedSeekFunctions.add(fn);
+    try {
+      Object.defineProperty(fn, SEEK_REAPPLY_WRAPPED, { value: true });
+    } catch {
+      // The WeakSet keeps frozen functions from being wrapped repeatedly.
+    }
+  };
+
+  const wrapFunction = (fn: unknown): unknown => {
+    if (typeof fn !== "function" || isWrapped(fn)) return fn;
+    const wrapped: SeekFunction = function (this: unknown, ...args: unknown[]): unknown {
+      const result = fn.apply(this, args);
+      reapply();
+      return result;
+    };
+    markWrapped(wrapped);
+    return wrapped;
+  };
+
+  const observeSeekProperty = (container: object, property: string): boolean => {
+    let observed = observedSeekProperties.get(container);
+    if (observed?.has(property)) return true;
+    const descriptor = Object.getOwnPropertyDescriptor(container, property);
+    if (descriptor?.configurable === false) {
+      const current = (container as Record<string, unknown>)[property];
+      if (typeof current === "function") {
+        (container as Record<string, unknown>)[property] = wrapFunction(current);
+        reapply();
+      }
+      return false;
+    }
+
+    let current = (container as Record<string, unknown>)[property];
+    const originalSetter = descriptor?.set;
+    Object.defineProperty(container, property, {
+      configurable: true,
+      enumerable: descriptor?.enumerable ?? true,
+      get: () => current,
+      set: (value: unknown) => {
+        current = wrapFunction(value);
+        originalSetter?.call(container, value);
+      },
+    });
+    current = wrapFunction(current);
+    observed ??= new Set<string>();
+    observed.add(property);
+    observedSeekProperties.set(container, observed);
+    reapply();
+    return true;
+  };
+
+  const observeGlobalContainer = (
+    name: "__hf" | "__player",
+    property: "seek" | "renderSeek",
+  ): boolean => {
+    let globals = observedGlobalProperties.get(target);
+    const descriptor = Object.getOwnPropertyDescriptor(target, name);
+    if (!globals?.has(name)) {
+      if (descriptor?.configurable === false) {
+        const current = target[name];
+        return current ? observeSeekProperty(current, property) : false;
+      }
+      let value = target[name];
+      Object.defineProperty(target, name, {
+        configurable: true,
+        enumerable: descriptor?.enumerable ?? true,
+        get: () => value,
+        set: (next: unknown) => {
+          value = next as typeof value;
+          if (value) observeSeekProperty(value, property);
+        },
+      });
+      globals ??= new Set<string>();
+      globals.add(name);
+      observedGlobalProperties.set(target, globals);
+    }
+    const current = target[name];
+    return current ? observeSeekProperty(current, property) : false;
+  };
+
+  const wrapAll = (): boolean => {
+    const hfObserved = observeGlobalContainer("__hf", "seek");
+    const playerObserved = observeGlobalContainer("__player", "renderSeek");
+    return hfObserved && playerObserved;
+  };
+
+  if (wrapAll()) return;
+  let remaining = 120;
+  const interval = target.setInterval(() => {
+    if (wrapAll()) {
+      target.clearInterval(interval);
+      return;
+    }
+    remaining -= 1;
+    if (remaining <= 0) target.clearInterval(interval);
+  }, 50);
 }

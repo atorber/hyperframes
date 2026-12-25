@@ -1,8 +1,14 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseBatchFile, runWithConcurrencyLimit } from "./render-batch.js";
+import { CliRuntimeError } from "../../utils/commandResult.js";
+import {
+  buildLambdaBatchRenderConfig,
+  parseBatchFile,
+  type RenderBatchArgs,
+} from "./render-batch.js";
+import { runWithConcurrencyLimit } from "../../utils/concurrency.js";
 
 let tmpDir: string;
 
@@ -72,6 +78,21 @@ describe("runWithConcurrencyLimit", () => {
     expect(out).toEqual([]);
   });
 
+  it("after a rejection starts nothing new and settles only once started work has finished", async () => {
+    const started: number[] = [];
+    let slowDone = false;
+    const run = runWithConcurrencyLimit([1, 2, 3, 4], 2, async (n) => {
+      started.push(n);
+      if (n === 2) throw new Error("boom");
+      await new Promise((r) => setTimeout(r, 30));
+      slowDone = true;
+      return n;
+    });
+    await expect(run).rejects.toThrow(/boom/);
+    expect(started).toEqual([1, 2]);
+    expect(slowDone).toBe(true);
+  });
+
   it("propagates the first worker rejection", async () => {
     await expect(
       runWithConcurrencyLimit([1, 2, 3], 2, async (n) => {
@@ -110,19 +131,9 @@ describe("parseBatchFile", () => {
     expect(out[1]?.lineNumber).toBe(5);
   });
 
-  // Helper: stub `process.exit` to throw a sentinel, run the parser, and
-  // verify it called exit(1). Dedupes the 3 error-path tests so each one
-  // is a single readable assertion.
+  // Keep malformed input assertions focused on the typed command boundary.
   function expectExitOne(content: string): void {
-    const exitSpy = vi.spyOn(process, "exit").mockImplementation(() => {
-      throw new Error("EXIT_CALLED");
-    });
-    try {
-      expect(() => parseBatchFile(writeBatch(content))).toThrow(/EXIT_CALLED/);
-      expect(exitSpy).toHaveBeenCalledWith(1);
-    } finally {
-      exitSpy.mockRestore();
-    }
+    expect(() => parseBatchFile(writeBatch(content))).toThrow(CliRuntimeError);
   }
 
   it("exits with a clear message on malformed JSON, naming the offending line", () => {
@@ -135,5 +146,50 @@ describe("parseBatchFile", () => {
 
   it("rejects variables that's not a plain object", () => {
     expectExitOne('{"outputKey":"renders/a.mp4","variables":[1,2,3]}\n');
+  });
+});
+
+// See `../cloudrun.test.ts` / `./render.test.ts` for the sibling wire-config
+// coverage. Repeating it at every entrypoint is deliberate: cross-scaffold
+// drift is exactly what shipped PR #2529 R2 CHANGES_REQUESTED.
+describe("buildLambdaBatchRenderConfig — aspect-agnostic wire threading", () => {
+  const baseArgs: RenderBatchArgs = {
+    projectDir: "/tmp/hf-batch",
+    stackName: "hf-test",
+    batch: "/tmp/batch.jsonl",
+    fps: 30,
+    width: 1080,
+    height: 1920,
+    format: "mp4",
+    json: false,
+  };
+
+  it("threads outputResolutionAspectAgnostic=true through for portrait 1080p", () => {
+    // The batch entrypoint fans out N Step Functions executions from a
+    // single wire config, so a dropped alias flag multiplies into N broken
+    // renders — pin it here.
+    const config = buildLambdaBatchRenderConfig({
+      ...baseArgs,
+      outputResolution: "landscape",
+      outputResolutionAspectAgnostic: true,
+    });
+    expect(config.outputResolution).toBe("landscape");
+    expect(config.outputResolutionAspectAgnostic).toBe(true);
+  });
+
+  it("keeps the aspect-agnostic key absent when the flag is a canonical preset", () => {
+    const config = buildLambdaBatchRenderConfig({ ...baseArgs, outputResolution: "portrait-4k" });
+    expect(config.outputResolution).toBe("portrait-4k");
+    expect(config.outputResolutionAspectAgnostic).toBeUndefined();
+  });
+
+  it("sends the delivery options to every batch entry", () => {
+    expect(
+      buildLambdaBatchRenderConfig({ ...baseArgs, keyframeIntervalSeconds: 2, maxBitrate: "8M" }),
+    ).toMatchObject({ keyframeIntervalSeconds: 2, maxBitrate: "8M" });
+  });
+
+  it("hands the deploy's reserved concurrency to the planner", () => {
+    expect(buildLambdaBatchRenderConfig(baseArgs, 64).workerConcurrency).toBe(64);
   });
 });

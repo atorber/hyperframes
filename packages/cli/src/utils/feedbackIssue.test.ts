@@ -27,7 +27,7 @@ describe("buildIssueUrl", () => {
     const url = buildIssueUrl(base);
     expect(decoded(url, "title")).toBe("[feedback] GSAP timeline froze on seek");
     const body = decoded(url, "body");
-    expect(body).toContain("2/5");
+    expect(body).toContain("2/10");
     expect(body).toContain("https://hyperframes.dev/p/abc123");
     expect(body).toContain("os=darwin/arm64");
     expect(body).toContain("cli=1.2.3");
@@ -35,7 +35,7 @@ describe("buildIssueUrl", () => {
 
   it("falls back to a generic title when there is no comment", () => {
     const url = buildIssueUrl({ ...base, comment: undefined });
-    expect(decoded(url, "title")).toBe("Render feedback (rating 2/5)");
+    expect(decoded(url, "title")).toBe("Render feedback (rating 2/10)");
   });
 
   it("truncates an overlong comment in the body", () => {
@@ -46,6 +46,21 @@ describe("buildIssueUrl", () => {
     expect(body).toContain("…");
     // Whole URL stays well under the ~8 KB pre-fill limit.
     expect(url.length).toBeLessThan(8000);
+  });
+
+  it("keeps title truncation from splitting an emoji", () => {
+    const url = buildIssueUrl({ ...base, comment: `${"x".repeat(78)}😀tail` });
+    expect(decoded(url, "title")).toBe(`[feedback] ${"x".repeat(78)}…`);
+  });
+
+  it("keeps body truncation from splitting an emoji", () => {
+    const url = buildIssueUrl({ ...base, comment: `Short title\n${"x".repeat(3986)}😀tail` });
+    expect(decoded(url, "body")).toContain(`Short title\n${"x".repeat(3986)}…`);
+  });
+
+  it("preserves complete emojis that fit before the title cutoff", () => {
+    const url = buildIssueUrl({ ...base, comment: `${"x".repeat(77)}😀tail` });
+    expect(decoded(url, "title")).toBe(`[feedback] ${"x".repeat(77)}😀…`);
   });
 
   it("strips a trailing .git from the repo url", () => {

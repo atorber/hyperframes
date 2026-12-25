@@ -1,75 +1,14 @@
-/**
- * Sequencer cleanup + error-details helpers shared by the cancel and
- * error paths in `executeRenderJob`.
- */
+/** Error-detail construction shared by render failure paths. */
 
-import { rmSync } from "node:fs";
+import { lstatSync, readdirSync, rmSync } from "node:fs";
 import { freemem } from "node:os";
-import { type CaptureSession, closeCaptureSession } from "@hyperframes/engine";
-import type { FileServerHandle } from "../fileServer.js";
-import { defaultLogger, type ProducerLogger } from "../../logger.js";
+import { basename, dirname, join, resolve } from "node:path";
+import { toWin32LongPath } from "@hyperframes/core/atomic-file";
+import { type SubTimelineWaitOutcome } from "@hyperframes/engine";
 import type { HdrDiagnostics, RenderJob } from "../renderOrchestrator.js";
 import { normalizeErrorMessage } from "../../utils/errorMessage.js";
 import type { RenderObservabilitySummary } from "./observability.js";
-
-/**
- * Wrap a cleanup operation so it never throws, but logs any failure.
- * The sequencer needs to keep tearing down resources even when one of
- * them is stuck (e.g. a `fileServer.close()` hitting a TCP race); a
- * thrown cleanup error would mask the original render failure.
- */
-export async function safeCleanup(
-  label: string,
-  fn: () => Promise<void> | void,
-  log: ProducerLogger = defaultLogger,
-): Promise<void> {
-  try {
-    await fn();
-  } catch (err) {
-    log.debug(`Cleanup failed (${label})`, {
-      error: err instanceof Error ? err.message : String(err),
-    });
-  }
-}
-
-/**
- * Close the file server, close the probe session, and remove the
- * working directory. Each step runs through `safeCleanup` so a stuck
- * resource doesn't mask the original render error.
- */
-export async function cleanupRenderResources(input: {
-  fileServer: FileServerHandle | null;
-  probeSession: CaptureSession | null;
-  workDir: string;
-  debug: boolean;
-  log: ProducerLogger;
-  /** Suffix appended to safeCleanup labels. Pinned to the existing diagnostic payloads. */
-  label: "cancel" | "error";
-}): Promise<void> {
-  const { fileServer, probeSession, workDir, debug, log, label } = input;
-  if (fileServer) {
-    const fs = fileServer;
-    await safeCleanup(
-      `close file server (${label})`,
-      () => {
-        fs.close();
-      },
-      log,
-    );
-  }
-  if (probeSession) {
-    const session = probeSession;
-    await safeCleanup(`close probe session (${label})`, () => closeCaptureSession(session), log);
-  }
-  if (!debug) {
-    // `force: true` swallows ENOENT, so no need to existsSync first.
-    await safeCleanup(
-      `remove workDir (${label})`,
-      () => rmSync(workDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }),
-      log,
-    );
-  }
-}
+import type { MissingPathFacts } from "./missingPath.js";
 
 /**
  * Build the `RenderJob.errorDetails` shape downstream consumers (SSE,
@@ -82,6 +21,8 @@ export function buildRenderErrorDetails(input: {
   perfStages: Record<string, number>;
   hdrDiagnostics: HdrDiagnostics;
   observability?: RenderObservabilitySummary;
+  subTimelineWait?: SubTimelineWaitOutcome;
+  missingPath?: MissingPathFacts;
 }): NonNullable<RenderJob["errorDetails"]> {
   const errorMessage = normalizeErrorMessage(input.error);
   const errorStack = input.error instanceof Error ? input.error.stack : undefined;
@@ -99,5 +40,57 @@ export function buildRenderErrorDetails(input: {
         ? { ...input.hdrDiagnostics }
         : undefined,
     observability: input.observability,
+    subTimelineWait: input.subTimelineWait,
+    missingPath: input.missingPath,
   };
+}
+
+export function hasNonEmptyFile(filePath: string): boolean {
+  try {
+    const stat = lstatSync(toWin32LongPath(filePath));
+    return stat.isFile() && stat.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Remove everything in `workDir` (including its owner record) except `keepFilePath`. */
+export function cleanWorkDirExcept(workDir: string, keepFilePath: string): void {
+  if (resolve(dirname(keepFilePath)) !== resolve(workDir)) return;
+  const keepName = basename(keepFilePath);
+  let entries: string[];
+  try {
+    entries = readdirSync(toWin32LongPath(workDir));
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const sameName =
+      process.platform === "win32"
+        ? entry.toLowerCase() === keepName.toLowerCase()
+        : entry === keepName;
+    if (sameName) continue;
+    try {
+      rmSync(toWin32LongPath(join(workDir, entry)), {
+        recursive: true,
+        force: true,
+        maxRetries: 3,
+        retryDelay: 100,
+      });
+    } catch {
+      // Best-effort removal of sibling temp entries so the kept file and dispose() never fail.
+    }
+  }
+}
+
+export function appendPreservedVideoPath(error: unknown, videoOnlyPath: string): unknown {
+  const suffix = ` (encoded video kept at ${videoOnlyPath})`;
+  if (error instanceof Error) {
+    if (!error.message.includes(videoOnlyPath)) {
+      error.message = `${error.message}${suffix}`;
+    }
+    return error;
+  }
+  const text = String(error);
+  return new Error(text.includes(videoOnlyPath) ? text : `${text}${suffix}`, { cause: error });
 }

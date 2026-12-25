@@ -7,6 +7,7 @@
  * pretty-printer churn. Consumes ParsedGsapAcornForWrite from gsapParserAcorn.ts.
  */
 import MagicString from "magic-string";
+import { tokenizer, tokTypes, type ExpressionStatement } from "acorn";
 import type {
   GsapAnimation,
   GsapPercentageKeyframe,
@@ -14,19 +15,40 @@ import type {
   ArcPathSegment,
 } from "./gsapSerialize.js";
 import {
+  authorsKeyframes,
   resolveConversionProps,
   extractArcWaypoints,
   buildMotionPathObjectCode,
+  mergePercentageKeyframes,
+  plainPercentKey,
+  scriptJson,
+  tweenMethodCode,
+  STUDIO_HOLD_MARKER,
+  isStudioHoldSet,
 } from "./gsapSerialize.js";
 import {
+  locateTween,
   parseGsapScriptAcornForWrite,
   type ParsedGsapAcornForWrite,
   type TweenCallInfo,
 } from "./gsapParserAcorn.js";
-import { classifyPropertyGroup } from "./gsapConstants.js";
+import {
+  classifyPropertyGroup,
+  isTweenConfigKey,
+  isXYPositionWrite,
+  holdScope,
+  keyframeHoldForAnimation,
+} from "./gsapConstants.js";
 import type { PropertyGroupName } from "./gsapConstants.js";
+import {
+  findObjectArrayKeyframeIndex,
+  getCompatibleObjectArrayKeyframeTiming,
+} from "./gsapObjectArrayTiming.js";
 import type { SplitAnimationsOptions, SplitAnimationsResult } from "./gsapSerialize.js";
 import * as acornWalk from "acorn-walk";
+import { clipQueryRoot, clipTweenMatcher, hasExplicitTime } from "./clipTweens.js";
+
+export { clipQueryRoot, clipTweenMatcher, hasExplicitTime };
 
 // acorn ESTree nodes are structurally untyped here; mirror gsapParserAcorn.ts /
 // gsapInline.ts rather than re-deriving the full ESTree union for every access.
@@ -40,25 +62,32 @@ type Node = any;
 // always number|string and use the shared serializeValue (recast parity).
 function valueToCode(value: unknown): string {
   if (typeof value === "string" && value.startsWith("__raw:")) return value.slice(6);
-  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "string") return scriptJson(value);
   if (typeof value === "number") return Number.isNaN(value) ? "0" : String(value);
   if (typeof value === "boolean") return String(value);
-  return JSON.stringify(value);
+  return scriptJson(value);
 }
 
 function safeKey(key: string): string {
-  return /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(key) ? key : JSON.stringify(key);
+  if (key === "__proto__") return '["__proto__"]';
+  return /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(key) ? key : scriptJson(key);
 }
 
 // fallow-ignore-next-line complexity
 function buildTweenStatementCode(timelineVar: string, anim: Omit<GsapAnimation, "id">): string {
-  const selector = JSON.stringify(anim.targetSelector);
+  const selector = scriptJson(anim.targetSelector);
   const props: Record<string, number | string> = { ...anim.properties };
   if (anim.method !== "set" && anim.duration !== undefined) props.duration = anim.duration;
   if (anim.ease) props.ease = anim.ease;
   const entries = Object.entries(props).map(([k, v]) => `${safeKey(k)}: ${valueToCode(v)}`);
+  const emitted = new Set(Object.keys(props));
   if (anim.extras) {
     for (const [k, v] of Object.entries(anim.extras)) {
+      // A key carried by both properties and extras (a set's parsed
+      // `immediateRender: true`) must emit once — properties win. Same
+      // dedupe shape as the recast twin (gsapParser.ts buildTweenStatementCode).
+      if (emitted.has(k)) continue;
+      emitted.add(k);
       entries.push(`${safeKey(k)}: ${valueToCode(v)}`);
     }
   }
@@ -76,7 +105,7 @@ function buildTweenStatementCode(timelineVar: string, anim: Omit<GsapAnimation, 
   if (anim.method === "set" && anim.global) {
     return `gsap.set(${selector}, ${objCode});`;
   }
-  return `${timelineVar}.${anim.method}(${selector}, ${objCode}, ${posCode});`;
+  return `${timelineVar}.${tweenMethodCode(anim.method)}(${selector}, ${objCode}, ${posCode});`;
 }
 
 // ── AST node helpers ─────────────────────────────────────────────────────────
@@ -89,9 +118,25 @@ function propKeyName(prop: Node): string | undefined {
   return prop?.key?.name ?? prop?.key?.value;
 }
 
+function spreadEntry(prop: Node, source: string): string | null {
+  return prop?.type === "SpreadElement" ? source.slice(prop.start, prop.end) : null;
+}
+
+function isMethodLike(prop: Node): boolean {
+  return Boolean(prop.method || prop.kind === "get" || prop.kind === "set");
+}
+
+function keptPropKey(prop: Node, drop: (key: string) => boolean): string | null {
+  if (!isObjectProperty(prop)) return null;
+  const key = propKeyName(prop);
+  return typeof key === "string" && !drop(key) ? key : null;
+}
+
 function findPropertyNode(varsArgNode: Node, key: string): Node | undefined {
   if (varsArgNode?.type !== "ObjectExpression") return undefined;
-  for (const prop of varsArgNode.properties ?? []) {
+  const properties = varsArgNode.properties ?? [];
+  for (let index = properties.length - 1; index >= 0; index--) {
+    const prop = properties[index];
     if (!isObjectProperty(prop)) continue;
     if (propKeyName(prop) === key) return prop;
   }
@@ -166,6 +211,54 @@ function overwriteVarsArg(ms: MagicString, call: TweenCallInfo, objCode: string)
   ms.overwrite(call.varsArg.start, call.varsArg.end, objCode);
 }
 
+const appendedEmptyObjects = new WeakMap<MagicString, WeakSet<Node>>();
+
+function overwritePropValue(ms: MagicString, prop: Node, code: string): void {
+  if (prop.shorthand || isMethodLike(prop)) {
+    const key = propKeyName(prop);
+    if (typeof key === "string") {
+      ms.overwrite(prop.start, prop.end, `${safeKey(key)}: ${code}`);
+      return;
+    }
+  }
+  ms.overwrite(prop.value.start, prop.value.end, code);
+}
+
+function appendObjectEntry(ms: MagicString, objNode: Node, entry: string): void {
+  const props = objNode.properties ?? [];
+  const last = props[props.length - 1];
+  if (last) {
+    ms.appendRight(last.end, `, ${entry}`);
+    return;
+  }
+  let appended = appendedEmptyObjects.get(ms);
+  if (!appended) {
+    appended = new WeakSet<Node>();
+    appendedEmptyObjects.set(ms, appended);
+  }
+  const sep = appended.has(objNode) ? ", " : "";
+  appended.add(objNode);
+  ms.appendLeft(objNode.end - 1, `${sep}${entry}`);
+}
+
+function callFirstArgEnd(source: string, callNode: Node, argNode: Node): number {
+  let end = argNode.end;
+  for (const token of tokenizer(source.slice(argNode.end, callNode.end), {
+    ecmaVersion: "latest",
+    sourceType: "script",
+  })) {
+    if (token.type === tokTypes.comma) return end;
+    if (token.type === tokTypes.parenR) {
+      const next = argNode.end + token.end;
+      if (next >= callNode.end) return end;
+      end = next;
+    } else {
+      break;
+    }
+  }
+  return end;
+}
+
 /**
  * Update a property value if it exists, or append a new key: val before the
  * closing `}`. Call with the full ObjectExpression node.
@@ -174,45 +267,15 @@ function upsertProp(ms: MagicString, objNode: Node, key: string, value: unknown)
   if (objNode?.type !== "ObjectExpression") return;
   const existing = findPropertyNode(objNode, key);
   if (existing) {
-    ms.overwrite(existing.value.start, existing.value.end, valueToCode(value));
+    overwritePropValue(ms, existing, valueToCode(value));
   } else {
-    const sep = objNode.properties.length > 0 ? ", " : "";
-    ms.appendLeft(objNode.end - 1, `${sep}${safeKey(key)}: ${valueToCode(value)}`);
+    appendObjectEntry(ms, objNode, `${safeKey(key)}: ${valueToCode(value)}`);
   }
 }
 
-/**
- * Vars keys that are NOT editable transform/style props: builtins
- * (duration/ease/delay), dropped callbacks, and extras (stagger/yoyo/repeat/…).
- * The exact union of recast's BUILTIN_VAR_KEYS + DROPPED_VAR_KEYS + EXTRAS_KEYS,
- * so both writers classify vars keys identically. (Distinct from the keyframe-
- * conversion NON_EDITABLE_VAR_KEYS below, which intentionally omits `ease`
- * because that path re-emits ease separately.)
- */
-const NON_EDITABLE_PROP_KEYS = new Set([
-  "duration",
-  "ease",
-  "delay",
-  "onComplete",
-  "onStart",
-  "onUpdate",
-  "onRepeat",
-  "stagger",
-  "yoyo",
-  "repeat",
-  "repeatDelay",
-  "snap",
-  "overwrite",
-  "immediateRender",
-]);
-
-/**
- * Editable transform/style key test: anything NOT a builtin, dropped callback, or
- * extras key. Mirrors recast's isEditablePropertyKey so both writers classify
- * vars keys identically.
- */
+/** Editable transform/style key test, the same split both parsers make. */
 function isEditableVarKey(key: string): boolean {
-  return !NON_EDITABLE_PROP_KEYS.has(key);
+  return !isTweenConfigKey(key);
 }
 
 /**
@@ -230,10 +293,18 @@ function preservedEntries(
   const entries: string[] = [];
   const keys = new Set<string>();
   for (const prop of objNode.properties ?? []) {
-    if (!isObjectProperty(prop)) continue;
-    const key = propKeyName(prop);
-    if (typeof key !== "string" || drop(key)) continue;
+    const spread = spreadEntry(prop, source);
+    if (spread !== null) {
+      entries.push(spread);
+      continue;
+    }
+    const key = keptPropKey(prop, drop);
+    if (key === null) continue;
     keys.add(key);
+    if (!(key in overrides) && isMethodLike(prop)) {
+      entries.push(source.slice(prop.start, prop.end));
+      continue;
+    }
     const code =
       key in overrides
         ? valueToCode(overrides[key])
@@ -263,10 +334,16 @@ function reconcileEditableProps(
   const overrides = nonEditableOverrides ?? {};
   const { entries, keys } = preservedEntries(objNode, source, isEditableVarKey, overrides);
   for (const [key, value] of Object.entries(overrides)) {
-    if (!keys.has(key)) entries.push(`${safeKey(key)}: ${valueToCode(value)}`);
+    if (!keys.has(key)) {
+      keys.add(key);
+      entries.push(`${safeKey(key)}: ${valueToCode(value)}`);
+    }
   }
   for (const [key, value] of Object.entries(newProps)) {
-    entries.push(`${safeKey(key)}: ${valueToCode(value)}`);
+    // A non-editable key riding along in newProps (immediateRender read off
+    // live tween vars) is already preserved above — emitting it again writes
+    // `immediateRender: true, immediateRender: true` into the file.
+    if (!keys.has(key)) entries.push(`${safeKey(key)}: ${valueToCode(value)}`);
   }
   ms.overwrite(objNode.start, objNode.end, `{ ${entries.join(", ")} }`);
 }
@@ -285,20 +362,40 @@ function isTimelineRooted(node: Node, timelineVar: string, script: string): bool
 }
 
 /**
- * Find the byte offset after which to insert a new statement (tween or label).
+ * Byte offset to insert a new tween or label at: never above the timeline declaration.
  * Returns null when no timeline declaration exists in the script — callers must
  * not emit `tl.xxx()` calls in that case as `tl` would be undefined at render.
  */
 function findInsertionPoint(parsed: ParsedGsapAcornForWrite): number | null {
+  const tlDecl = findTimelineDeclarationStatement(parsed.ast, parsed.timelineVar);
   const lastLocated = parsed.located[parsed.located.length - 1];
   if (lastLocated) {
     const lastCall = lastLocated.call;
     const exprStmt = findEnclosingExpressionStatement(lastCall.ancestors);
-    return exprStmt?.end ?? lastCall.node.end;
+    const lastCallEnd = exprStmt?.end ?? lastCall.node.end;
+    return Math.max(lastCallEnd, tlDecl?.end ?? 0);
   }
   if (!parsed.hasTimeline) return null;
-  const tlDecl = findTimelineDeclarationStatement(parsed.ast, parsed.timelineVar);
   return tlDecl?.end ?? (parsed.ast.end as number);
+}
+
+/**
+ * Line-start offset of the timeline declaration — where a global `gsap.set`
+ * must be inserted. A base set emitted AFTER the tween calls gets wiped on the
+ * next seek-driven rebuild: when a `from()` tween on the same target lazily
+ * initializes during a backwards render (the studio rebind's `progress(0.0001)`
+ * after a soft reload), GSAP reverts its internal isFromStart set, removing the
+ * whole inline `transform` — and the base set's x/y with it. Emitted BEFORE the
+ * timeline, the set is part of the pre-tween state the from() records, so every
+ * revert restores it instead. Returns null when no declaration exists.
+ */
+function findGlobalSetInsertionPoint(
+  parsed: ParsedGsapAcornForWrite,
+  script: string,
+): number | null {
+  const tlDecl = findTimelineDeclarationStatement(parsed.ast, parsed.timelineVar);
+  if (!tlDecl) return null;
+  return script.lastIndexOf("\n", tlDecl.start) + 1;
 }
 
 // ── Public write API ─────────────────────────────────────────────────────────
@@ -312,8 +409,8 @@ export function updateAnimationInScript(
   if (!Object.keys(updates).length) return script;
   const parsed = parseGsapScriptAcornForWrite(script);
   if (!parsed) return script;
-  const target = parsed.located.find((l) => l.id === animationId);
-  if (!target) return script;
+  const target = locateTween(parsed, animationId);
+  if (!target || (updates.properties && target.animation.hasUnresolvedKeyframes)) return script;
 
   const ms = new MagicString(script);
   const { call }: { call: TweenCallInfo } = target;
@@ -370,7 +467,31 @@ export function updateAnimationInScript(
     overwritePosition(ms, call, updates.position);
   }
 
+  relocateGlobalSet(ms, parsed, target, script);
   return ms.toString();
+}
+
+// Heal legacy scripts: a global `gsap.set` sitting after the timeline
+// declaration is subject to the from()-init revert wipe (see
+// findGlobalSetInsertionPoint) — relocate it above the declaration whenever
+// it's touched, so the next nudge fixes files written before the reorder.
+function relocateGlobalSet(
+  ms: MagicString,
+  parsed: ParsedGsapAcornForWrite,
+  { animation, call }: ParsedGsapAcornForWrite["located"][number],
+  script: string,
+): void {
+  if (animation.method !== "set" || !animation.global) return;
+  const globalSetPoint = findGlobalSetInsertionPoint(parsed, script);
+  const exprStmt = findEnclosingExpressionStatement(call.ancestors);
+  if (globalSetPoint === null || !exprStmt || exprStmt.start <= globalSetPoint) return;
+  const lineStart = script.lastIndexOf("\n", exprStmt.start) + 1;
+  const moveStart = /^\s*$/.test(script.slice(lineStart, exprStmt.start))
+    ? lineStart
+    : exprStmt.start;
+  const moveEnd =
+    exprStmt.end < script.length && script[exprStmt.end] === "\n" ? exprStmt.end + 1 : exprStmt.end;
+  ms.move(moveStart, moveEnd, globalSetPoint);
 }
 
 /**
@@ -383,12 +504,13 @@ function overwritePosition(ms: MagicString, call: TweenCallInfo, position: numbe
   if (call.positionArg) {
     ms.overwrite(call.positionArg.start, call.positionArg.end, valueToCode(position));
   } else {
-    ms.appendLeft(call.node.end - 1, `, ${valueToCode(position)}`);
+    const last = call.node.arguments.at(-1);
+    ms.appendLeft(last ? last.end : call.node.end - 1, `, ${valueToCode(position)}`);
   }
 }
 
 /**
- * Shift every tween targeting `targetSelector` by `delta` seconds (clamped ≥0),
+ * Shift every tween the clip at `targetSelector` carries by `delta` seconds (clamped ≥0),
  * rewriting each call's position argument. Mirrors recast's shiftPositionsInScript
  * (used by timeline clip-move to keep GSAP positions in sync with the clip start).
  */
@@ -396,23 +518,290 @@ export function shiftPositionsInScript(
   script: string,
   targetSelector: string,
   delta: number,
+  root?: ParentNode,
 ): string {
-  const parsed = parseGsapScriptAcornForWrite(script);
-  if (!parsed) return script;
-  const ms = new MagicString(script);
-  let changed = false;
-  for (const entry of parsed.located) {
-    if (entry.animation.targetSelector !== targetSelector) continue;
-    if (typeof entry.animation.position !== "number") continue;
-    const newPos = Math.max(0, Math.round((entry.animation.position + delta) * 1000) / 1000);
-    overwritePosition(ms, entry.call, newPos);
-    changed = true;
+  return retimeClipTweensInScript(script, [{ kind: "shift", targetSelector, delta }], root).script;
+}
+
+export type ClipTweenRetime =
+  | { kind: "shift"; targetSelector: string; delta: number }
+  | {
+      kind: "scale";
+      targetSelector: string;
+      oldStart: number;
+      oldDuration: number;
+      newStart: number;
+      newDuration: number;
+    };
+
+const isLiveRetime = (r: ClipTweenRetime) =>
+  r.kind === "shift" || (r.oldDuration > 0 && r.newDuration > 0);
+
+/** Moves `animation`'s written position and duration for one retime; says which of the two it wrote. */
+function applyRetime(
+  animation: GsapAnimation,
+  retime: ClipTweenRetime,
+  label: { fixed: boolean } | null,
+): { position: boolean; duration: boolean } {
+  if (retime.kind === "shift") {
+    const shifted = shiftedTweenPosition(animation, retime.delta, label);
+    if (shifted === null) return { position: false, duration: false };
+    animation.position = shifted;
+    return { position: true, duration: false };
   }
-  return changed ? ms.toString() : script;
+  const touched = { position: false, duration: false };
+  if (!isLiveRetime(retime) || typeof animation.position !== "number") return touched;
+  const ratio = retime.newDuration / retime.oldDuration;
+  if (hasExplicitTime(animation)) {
+    const scaled = retime.newStart + (animation.position - retime.oldStart) * ratio;
+    animation.position = Math.max(0, Math.round(scaled * 1000) / 1000);
+    touched.position = true;
+  }
+  if (typeof animation.duration === "number" && animation.duration > 0) {
+    animation.duration = Math.max(0.001, Math.round(animation.duration * ratio * 1000) / 1000);
+    touched.duration = true;
+  }
+  return touched;
 }
 
 /**
- * Linearly remap every tween targeting `targetSelector` from the old clip
+ * Applies `retimes` in order with one parse: the bytes equal running shift/scalePositionsInScript once
+ * per retime. `changed[i]` says whether retime i moved a value.
+ */
+export function retimeClipTweensInScript(
+  script: string,
+  retimes: readonly ClipTweenRetime[],
+  root?: ParentNode,
+): { script: string; changed: boolean[] } {
+  const changed = retimes.map(() => false);
+  const parsed = retimes.some(isLiveRetime) ? parseGsapScriptAcornForWrite(script) : null;
+  if (!parsed) return { script, changed };
+  const labels = labelDefinitions(parsed.ast);
+  // Matchers share one query cache: each selector is looked up in the DOM once, not once per clip.
+  const queries = new Map<string, Element[]>();
+  const matchers = retimes.map((r) => clipTweenMatcher(r.targetSelector, root, queries));
+  const ms = new MagicString(script);
+  let wrote = false;
+  for (const entry of parsed.located) {
+    const animation = { ...entry.animation };
+    let position = false;
+    let duration = false;
+    retimes.forEach((retime, i) => {
+      if (!matchers[i]!(animation)) return;
+      const before = [animation.position, animation.duration];
+      const touched = applyRetime(
+        animation,
+        retime,
+        labelAtCall(labels, animation.position, entry.call.node.start),
+      );
+      position ||= touched.position;
+      duration ||= touched.duration;
+      if (before[0] !== animation.position || before[1] !== animation.duration) changed[i] = true;
+    });
+    if (position) overwritePosition(ms, entry.call, animation.position as number | string);
+    if (duration) upsertProp(ms, entry.call.varsArg, "duration", animation.duration);
+    wrote ||= position || duration;
+  }
+  return { script: wrote ? ms.toString() : script, changed };
+}
+
+/** Copies each tween on `fromSelector` for `toSelector`, `delta` seconds later, in its own argument text. Exact or
+ *  absent: only a tween at a number, written straight in the timeline's own block, is copied. */
+export function copyAnimationsInScript(
+  script: string,
+  fromSelector: string,
+  toSelector: string,
+  delta: number,
+  { callbacks = true }: { callbacks?: boolean } = {},
+): string {
+  const parsed = parseGsapScriptAcornForWrite(script);
+  if (!parsed) return script;
+  const labels = labelDefinitions(parsed.ast);
+  const block = timelineBlock(parsed);
+  const target = scriptJson(toSelector);
+  const ms = new MagicString(script);
+  const tweens: string[] = [];
+  for (const { animation, call } of parsed.located) {
+    if (animation.targetSelector !== fromSelector || !copyable(call)) continue;
+    const args = [target, ...argumentText(call, script, callbacks)];
+    const statement = findEnclosingExpressionStatement(call.ancestors);
+    if (call.global && statement && inBlock(call, statement)) {
+      ms.appendLeft(
+        statement.end,
+        `\n${indentAt(script, statement.start)}gsap.set(${args.join(", ")});`,
+      );
+    } else if (block.body.includes(statement)) {
+      const position = copiedPosition(call, script, delta, labels);
+      if (position !== null)
+        tweens.push(`${parsed.timelineVar}.${call.method}(${[...args, position].join(", ")});`);
+    }
+  }
+  appendAtBlockEnd(ms, script, block, tweens);
+  return ms.toString();
+}
+
+/** A tween in a loop runs once per pass, one on a variable reads a name bound elsewhere, and one inside a callback or a
+ *  guard may never run: none is copied. The statement must be the tween's own chain. */
+function copyable(call: TweenCallInfo): boolean {
+  if (call.node.arguments[0]?.type !== "Literal" || call.ancestors.some(isLoopOrForEach))
+    return false;
+  let link = findEnclosingExpressionStatement(call.ancestors)?.expression;
+  while (link?.type === "CallExpression" && link !== call.node) link = link.callee?.object;
+  return link === call.node;
+}
+
+/** A statement straight in a block or the script: one that is an `if`'s bare body runs only when the `if` does. */
+function inBlock(call: TweenCallInfo, statement: Node): boolean {
+  return Array.isArray(call.ancestors[call.ancestors.indexOf(statement) - 1]?.body);
+}
+
+/** The call's own text for every argument but its target and position; without `callbacks`, its vars drop them. */
+function argumentText(call: TweenCallInfo, script: string, callbacks = true): string[] {
+  return call.node.arguments
+    .slice(1)
+    .filter((arg: Node) => arg !== call.positionArg)
+    .map((arg: Node) =>
+      callbacks || arg.type !== "ObjectExpression"
+        ? script.slice(arg.start, arg.end)
+        : varsWithoutCallbacks(arg, script),
+    );
+}
+
+const CALLBACK_KEY = /^(on[A-Z]\w*|callbackScope)$/;
+
+const isCallback = (prop: Node) =>
+  prop.type === "Property" && CALLBACK_KEY.test(prop.key?.name ?? prop.key?.value ?? "");
+
+function varsWithoutCallbacks(vars: Node, script: string): string {
+  const kept = vars.properties.filter((prop: Node) => !isCallback(prop));
+  if (kept.length === vars.properties.length) return script.slice(vars.start, vars.end);
+  return `{ ${kept.map((prop: Node) => script.slice(prop.start, prop.end)).join(", ")} }`;
+}
+
+function indentAt(script: string, at: number): string {
+  return /^[ \t]*/.exec(script.slice(script.lastIndexOf("\n", at - 1) + 1))![0];
+}
+
+/** At the end of the timeline's own block, before its return, so nothing that follows in its scope is pushed back. */
+function appendAtBlockEnd(
+  ms: MagicString,
+  script: string,
+  block: { body: Node[]; end: number },
+  lines: string[],
+): void {
+  if (lines.length === 0) return;
+  const last = block.body.at(-1);
+  const indent = last ? indentAt(script, last.start) : "";
+  const code = lines.map((line) => `${indent}${line}`).join("\n");
+  if (last?.type === "ReturnStatement") ms.appendLeft(last.start, `${code.trimStart()}\n${indent}`);
+  else ms.appendLeft(last?.end ?? block.end, `\n${code}`);
+}
+
+/** A number shifted by `delta`; a label, as written, when the copy stays at the same time. A position relative to the
+ *  tween before it ("+=1", "<") would move once appended, so it is not copied. */
+function copiedPosition(
+  call: TweenCallInfo,
+  script: string,
+  delta: number,
+  labels: ReadonlyMap<string, readonly LabelDefinition[]>,
+): string | null {
+  const value = call.positionArg?.value;
+  if (typeof value === "number") return valueToCode(shiftedPosition(value, delta));
+  if (delta !== 0 || typeof value !== "string" || /^\s*([<>]|[+-]=)/.test(value)) return null;
+  if (labelAtCall(labels, value, call.node.start)?.redefinedLater) return null;
+  return script.slice(call.positionArg!.start, call.positionArg!.end);
+}
+
+type LabelDefinition = { start: number; atNumber: boolean };
+
+/** The label a call `addLabel(name, at)` or `add(name, at)` defines. */
+function labelDefinedBy(node: Node): string | null {
+  const method = node.callee?.property?.name;
+  const name = node.arguments?.[0]?.value;
+  return (method === "addLabel" || method === "add") && typeof name === "string" ? name : null;
+}
+
+const atNumberArg = (node: Node) =>
+  node.arguments?.[1]?.type === "Literal" && typeof node.arguments[1].value === "number";
+
+/** Each label's definitions, by `addLabel(name, at)` or `add(name, at)`, in source order. */
+function labelDefinitions(ast: Node): Map<string, LabelDefinition[]> {
+  const defs = new Map<string, LabelDefinition[]>();
+  acornWalk.simple(ast, {
+    CallExpression(node: Node) {
+      const name = labelDefinedBy(node);
+      if (!name) return;
+      defs.set(name, [
+        ...(defs.get(name) ?? []),
+        { start: node.start, atNumber: atNumberArg(node) },
+      ]);
+    },
+  });
+  for (const list of defs.values()) list.sort((x, y) => x.start - y.start);
+  return defs;
+}
+
+const LABEL_POSITION = /^([^<>+\-=\s][^+=]*?)(?:([+-])=([\d.]+))?$/;
+
+/** GSAP reads a tween's label when its call runs: `fixed` when the latest definition before the call is a plain number,
+ *  `redefinedLater` when a copy appended after a later definition would land elsewhere. Null for no label. */
+function labelAtCall(
+  labels: ReadonlyMap<string, readonly LabelDefinition[]>,
+  position: unknown,
+  callStart: number,
+): { fixed: boolean; redefinedLater: boolean } | null {
+  const label = typeof position === "string" ? LABEL_POSITION.exec(position)?.[1] : undefined;
+  if (!label) return null;
+  const defs = labels.get(label) ?? [];
+  const before = defs.filter((def) => def.start < callStart);
+  return {
+    fixed: before.at(-1)?.atNumber === true,
+    redefinedLater: defs.length > before.length,
+  };
+}
+
+/** A tween's position moved by `delta`: a number, or a fixed label as a new offset from it; null when it stays. */
+function shiftedTweenPosition(
+  animation: GsapAnimation,
+  delta: number,
+  label: { fixed: boolean } | null,
+): number | string | null {
+  if (hasExplicitTime(animation)) return shiftedPosition(animation.position, delta);
+  return label?.fixed ? shiftedLabelPosition(animation.position as string, delta) : null;
+}
+
+/** A position at a fixed label ("end", "end-=1") moved by `delta` as a new offset from the same label. */
+function shiftedLabelPosition(position: string, delta: number): string {
+  const [, label, sign, amount] = LABEL_POSITION.exec(position)!;
+  const offset = Math.round(((sign === "-" ? -1 : 1) * Number(amount ?? 0) + delta) * 1000) / 1000;
+  if (offset === 0) return label!;
+  return offset > 0 ? `${label}+=${offset}` : `${label}-=${-offset}`;
+}
+
+function shiftedPosition(position: number, delta: number): number {
+  return Math.max(0, Math.round((position + delta) * 1000) / 1000);
+}
+
+/** The block (or program) whose statements declare the timeline; a timeline with no declaration lives at the top. */
+function timelineBlock(parsed: ParsedGsapAcornForWrite): { body: Node[]; end: number } {
+  const declaration = findTimelineDeclarationStatement(parsed.ast, parsed.timelineVar);
+  let block: Node = parsed.ast;
+  if (declaration) {
+    acornWalk.ancestor(parsed.ast, {
+      VariableDeclaration(node: Node, _state: unknown, ancestors: Node[]) {
+        if (node === declaration) block = ancestors[ancestors.length - 2];
+      },
+    });
+  }
+  return Array.isArray(block?.body) ? block : parsed.ast;
+}
+
+function isLoopOrForEach(node: Node): boolean {
+  return isLoopNode(node) || isForEachStatement(node) || node?.type === "DoWhileStatement";
+}
+
+/**
+ * Linearly remap every tween the clip at `targetSelector` carries from the old clip
  * [oldStart, oldDuration] onto the new [newStart, newDuration] (position and,
  * when present, duration scaled by the duration ratio). Mirrors recast's
  * scalePositionsInScript (used by timeline clip-resize).
@@ -424,28 +813,13 @@ export function scalePositionsInScript(
   oldDuration: number,
   newStart: number,
   newDuration: number,
+  root?: ParentNode,
 ): string {
-  if (oldDuration <= 0 || newDuration <= 0) return script;
-  const ratio = newDuration / oldDuration;
-  const parsed = parseGsapScriptAcornForWrite(script);
-  if (!parsed) return script;
-  const ms = new MagicString(script);
-  let changed = false;
-  for (const entry of parsed.located) {
-    if (entry.animation.targetSelector !== targetSelector) continue;
-    if (typeof entry.animation.position !== "number") continue;
-    const newPos = Math.max(
-      0,
-      Math.round((newStart + (entry.animation.position - oldStart) * ratio) * 1000) / 1000,
-    );
-    overwritePosition(ms, entry.call, newPos);
-    if (typeof entry.animation.duration === "number" && entry.animation.duration > 0) {
-      const newDur = Math.max(0.001, Math.round(entry.animation.duration * ratio * 1000) / 1000);
-      upsertProp(ms, entry.call.varsArg, "duration", newDur);
-    }
-    changed = true;
-  }
-  return changed ? ms.toString() : script;
+  return retimeClipTweensInScript(
+    script,
+    [{ kind: "scale", targetSelector, oldStart, oldDuration, newStart, newDuration }],
+    root,
+  ).script;
 }
 
 export function addAnimationToScript(
@@ -455,16 +829,38 @@ export function addAnimationToScript(
   const parsed = parseGsapScriptAcornForWrite(script);
   if (!parsed) return { script, id: "" };
 
-  const insertionPoint = findInsertionPoint(parsed);
-  if (insertionPoint === null) return { script, id: "" };
-
   const ms = new MagicString(script);
   const statementCode = buildTweenStatementCode(parsed.timelineVar, animation);
-  ms.appendLeft(insertionPoint, "\n" + statementCode);
+  const globalSetPoint =
+    animation.method === "set" && animation.global
+      ? findGlobalSetInsertionPoint(parsed, script)
+      : null;
+  if (globalSetPoint !== null) {
+    ms.appendLeft(globalSetPoint, statementCode + "\n");
+  } else {
+    const insertionPoint = findInsertionPoint(parsed);
+    if (insertionPoint === null) return { script, id: "" };
+    ms.appendLeft(insertionPoint, "\n" + statementCode);
+  }
 
   const result = ms.toString();
   const reParsed = parseGsapScriptAcornForWrite(result);
-  const newId = reParsed?.located[reParsed.located.length - 1]?.id ?? "";
+  // IDs are content-based, not positional — the new statement isn't necessarily
+  // the last located entry (a global set is inserted before the timeline).
+  // Diff against the pre-insert ids, counting duplicates.
+  const oldIdCounts = new Map<string, number>();
+  for (const entry of parsed.located) {
+    oldIdCounts.set(entry.id, (oldIdCounts.get(entry.id) ?? 0) + 1);
+  }
+  let newId = "";
+  for (const entry of reParsed?.located ?? []) {
+    const remaining = oldIdCounts.get(entry.id) ?? 0;
+    if (remaining === 0) {
+      newId = entry.id;
+      break;
+    }
+    oldIdCounts.set(entry.id, remaining - 1);
+  }
   return { script: result, id: newId };
 }
 
@@ -473,22 +869,123 @@ function removeCallFromMagicString(ms: MagicString, call: TweenCallInfo, script:
   const N = call.node;
   const exprStmt = findEnclosingExpressionStatement(call.ancestors);
   if (N.callee?.object?.type !== "CallExpression" && exprStmt?.expression === N) {
-    // Standalone `tl.method(...)` — remove the whole ExpressionStatement
-    const end =
-      exprStmt.end < script.length && script[exprStmt.end] === "\n"
-        ? exprStmt.end + 1
-        : exprStmt.end;
-    ms.remove(exprStmt.start, end);
+    removeStatementFromMagicString(ms, exprStmt, script);
   } else {
     // Chain link — splice out `.method(args)` from N.callee.object.end to N.end
     ms.remove(N.callee.object.end, N.end);
   }
 }
 
+function removeStatementFromMagicString(
+  ms: MagicString,
+  statement: ExpressionStatement,
+  script: string,
+): void {
+  const end = statement.end + (script[statement.end] === "\n" ? 1 : 0);
+  ms.remove(statement.start, end);
+}
+
+export function removeAnimationsForSelectors(
+  script: string,
+  selectors: ReadonlySet<string>,
+): string {
+  let current = script;
+  for (;;) {
+    const parsed = parseGsapScriptAcornForWrite(current);
+    if (!parsed) return current;
+    const selected = parsed.located.filter(({ animation }) =>
+      selectors.has(animation.targetSelector),
+    );
+    const first = selected[0];
+    if (!first) return current;
+    const declaration = parsed.timelineDeclaration;
+    if (
+      declaration &&
+      selected.some(
+        ({ call }) => call.node.start <= declaration.start && call.node.end >= declaration.end,
+      )
+    ) {
+      const updated = removeAnimationFromScript(current, first.id);
+      if (updated === current) return current;
+      current = updated;
+      continue;
+    }
+    return removeCallsFromScript(
+      current,
+      selected.map(({ call }) => call),
+    );
+  }
+}
+
+function removeCallsFromScript(script: string, calls: TweenCallInfo[]): string {
+  const ms = new MagicString(script);
+  removeCallsInMagicString(ms, calls, script);
+  return ms.toString();
+}
+
+function removeCallsInMagicString(ms: MagicString, calls: TweenCallInfo[], script: string): void {
+  const removedNodes = new Set(calls.map(({ node }) => node));
+  const statements = new Set<ExpressionStatement>();
+  for (const call of calls) {
+    const statement = fullyRemovedStatement(call, removedNodes);
+    if (statement) statements.add(statement);
+  }
+  for (const statement of statements) removeStatementFromMagicString(ms, statement, script);
+  for (const call of calls) {
+    if (statements.has(findEnclosingExpressionStatement(call.ancestors))) continue;
+    removeCallFromMagicString(ms, call, script);
+  }
+}
+
+/** Removes `remove` and writes `positions` with one parse: the bytes of removeAnimationFromScript per removed id,
+ * then updateAnimationInScript({ position }) per moved id, ids as this script's parse gives them; unknown ids stay. */
+export function editAnimationsInScript(
+  script: string,
+  {
+    remove = [],
+    positions = new Map(),
+  }: {
+    remove?: readonly string[];
+    positions?: ReadonlyMap<string, number>;
+  },
+): string {
+  const both = remove.find((id) => positions.has(id));
+  if (both !== undefined) throw new Error(`Tween ${both} is both removed and moved`);
+  const parsed = remove.length || positions.size ? parseGsapScriptAcornForWrite(script) : null;
+  if (!parsed) return script;
+  const removed = remove.flatMap((id) => locateTween(parsed, id) ?? []);
+  const moved = [...positions].flatMap(([id, position]) => {
+    const target = locateTween(parsed, id);
+    return target ? [{ target, position }] : [];
+  });
+  const ms = new MagicString(script);
+  removeCallsInMagicString(
+    ms,
+    removed.map(({ call }) => call),
+    script,
+  );
+  for (const { target, position } of moved) {
+    overwritePosition(ms, target.call, position);
+    relocateGlobalSet(ms, parsed, target, script);
+  }
+  return ms.toString();
+}
+
+function fullyRemovedStatement(
+  call: TweenCallInfo,
+  removedNodes: ReadonlySet<TweenCallInfo["node"]>,
+): ExpressionStatement | null {
+  const statement = findEnclosingExpressionStatement(call.ancestors);
+  if (statement?.expression !== call.node) return null;
+  let root = call.node;
+  while (root?.type === "CallExpression" && removedNodes.has(root)) root = root.callee.object;
+  return root && root.type !== "CallExpression" ? statement : null;
+}
+
 export function removeAnimationFromScript(script: string, animationId: string): string {
   const parsed = parseGsapScriptAcornForWrite(script);
   if (!parsed) return script;
-  const target = parsed.located.find((l) => l.id === animationId);
+  const target = locateTween(parsed, animationId);
   if (!target) return script;
 
   const ms = new MagicString(script);
@@ -505,7 +1002,7 @@ export function removeAnimationFromScript(script: string, animationId: string): 
  *
  * Keeps `keepId` (the write the commit just edited); falls back to the LAST
  * position write in source order (the runtime-effective one) if `keepId` is stale.
- * Removes every OTHER pure-position write (`propertyGroup === "position"`, which
+ * Removes every OTHER x/y position write (`isXYPositionWrite`, which
  * covers tl.to/from/fromTo flat-or-keyframed, tl.set, and standalone gsap.set,
  * including degenerate duration:0 tweens). Non-position writes for the same
  * selector (rotation / opacity / size / mixed) are left untouched.
@@ -518,7 +1015,7 @@ export function dedupePositionWritesInScript(
   const parsed = parseGsapScriptAcornForWrite(script);
   if (!parsed) return script;
   const posWrites = parsed.located.filter(
-    (l) => l.animation.targetSelector === selector && l.animation.propertyGroup === "position",
+    (l) => l.animation.targetSelector === selector && isXYPositionWrite(l.animation),
   );
   if (posWrites.length <= 1) return script;
   const keeper = posWrites.find((l) => l.id === keepId) ?? posWrites[posWrites.length - 1]!;
@@ -555,6 +1052,7 @@ function cssIdentityValue(prop: string): number {
 // Keys NOT in the editable set — preserved verbatim on the converted vars object
 // (matches the parser's classification: builtin/dropped/extras keys).
 const NON_EDITABLE_VAR_KEYS = new Set([
+  "id",
   "duration",
   "delay",
   "onComplete",
@@ -604,9 +1102,17 @@ function preservedVarsEntries(varsNode: Node, source: string): string[] {
   const entries: string[] = [];
   if (varsNode?.type !== "ObjectExpression") return entries;
   for (const prop of varsNode.properties ?? []) {
-    if (!isObjectProperty(prop)) continue;
-    const key = propKeyName(prop);
-    if (typeof key !== "string" || !NON_EDITABLE_VAR_KEYS.has(key)) continue;
+    const spread = spreadEntry(prop, source);
+    if (spread !== null) {
+      entries.push(spread);
+      continue;
+    }
+    const key = keptPropKey(prop, (k) => !NON_EDITABLE_VAR_KEYS.has(k));
+    if (key === null) continue;
+    if (isMethodLike(prop)) {
+      entries.push(source.slice(prop.start, prop.end));
+      continue;
+    }
     entries.push(`${safeKey(key)}: ${source.slice(prop.value.start, prop.value.end)}`);
   }
   return entries;
@@ -616,7 +1122,7 @@ function preservedVarsEntries(varsNode: Node, source: string): string[] {
 function buildConvertedVarsCode(animation: GsapAnimation, varsNode: Node, source: string): string {
   const { fromProps, toProps } = conversionEndpoints(animation);
   const easeEach = animation.ease;
-  const easeEachEntry = easeEach ? `, easeEach: ${JSON.stringify(easeEach)}` : "";
+  const easeEachEntry = easeEach ? `, easeEach: ${valueToCode(easeEach)}` : "";
   const kfCode = `{ "0%": ${recordToCode(fromProps)}, "100%": ${recordToCode(toProps)}${easeEachEntry} }`;
   const entries = [`keyframes: ${kfCode}`, ...preservedVarsEntries(varsNode, source)];
   if (easeEach) entries.push(`ease: "none"`);
@@ -792,6 +1298,77 @@ function findKfPropByPct(kfNode: Node, percentage: number): { prop: Node; idx: n
   return best;
 }
 
+function updateMotionPathPosition(
+  script: string,
+  target: ParsedGsapAcornForWrite["located"][number],
+  percentage: number,
+  properties: Record<string, number | string>,
+): string | undefined {
+  const waypoints = extractArcWaypoints(target.animation);
+  if (waypoints.length < 2) return undefined;
+  const pointIndex = Math.max(
+    0,
+    Math.min(waypoints.length - 1, Math.round((percentage / 100) * (waypoints.length - 1))),
+  );
+  const current = waypoints[pointIndex];
+  if (!current) return undefined;
+  const x = properties.x ?? current.x;
+  const y = properties.y ?? current.y;
+  if (typeof x !== "number" || typeof y !== "number") return undefined;
+  return updateMotionPathPointInScript(script, target.id, pointIndex, { x, y });
+}
+
+function updateTweenEase(script: string, animationId: string, ease: string): string | undefined {
+  const reparsed = parseGsapScriptAcornForWrite(script);
+  const target = locateTween(reparsed, animationId);
+  if (!target) return undefined;
+  const ms = new MagicString(script);
+  upsertProp(ms, target.call.varsArg, "ease", ease);
+  return ms.toString();
+}
+
+function updateMotionPathKeyframe(
+  script: string,
+  target: ParsedGsapAcornForWrite["located"][number],
+  percentage: number,
+  properties: Record<string, number | string>,
+  ease?: string,
+): string | undefined {
+  if (!target.animation.arcPath?.enabled || !findPropertyNode(target.call.varsArg, "motionPath")) {
+    return undefined;
+  }
+  const propertyKeys = Object.keys(properties);
+  if (propertyKeys.some((key) => key !== "x" && key !== "y")) return undefined;
+  const next =
+    propertyKeys.length === 0
+      ? script
+      : updateMotionPathPosition(script, target, percentage, properties);
+  if (next === undefined || ease === undefined) return next;
+  return updateTweenEase(next, target.id, ease);
+}
+
+function updateObjectKeyframe(
+  script: string,
+  prop: Node,
+  properties: Record<string, number | string>,
+  ease?: string,
+): string {
+  const ms = new MagicString(script);
+  // Merge into the authored object so an edit cannot discard unrelated
+  // keyframed properties at the same percentage.
+  if (prop.value?.type === "ObjectExpression") {
+    for (const [key, value] of Object.entries(properties)) {
+      upsertProp(ms, prop.value, key, value);
+    }
+    if (ease !== undefined) upsertProp(ms, prop.value, "ease", ease);
+  } else {
+    const record: Record<string, number | string> = { ...properties };
+    if (ease) record.ease = ease;
+    ms.overwrite(prop.value.start, prop.value.end, recordToCode(record));
+  }
+  return ms.toString();
+}
+
 export function updateKeyframeInScript(
   script: string,
   animationId: string,
@@ -801,15 +1378,20 @@ export function updateKeyframeInScript(
 ): string {
   const parsed = parseGsapScriptAcornForWrite(script);
   if (!parsed) return script;
-  const target = parsed.located.find((l) => l.id === animationId);
-  if (!target) return script;
+  const target = locateTween(parsed, animationId);
+  if (!target || target.animation.hasUnresolvedKeyframes) return script;
 
   const kfPropNode = findPropertyNode(target.call.varsArg, "keyframes");
-  if (!kfPropNode) return script;
+  if (!kfPropNode) {
+    // motionPath waypoints are exposed to Studio as synthetic keyframes, but
+    // GSAP authors their positions in `motionPath.path` and one ease for the
+    // whole tween. Commit both parts when a Studio gesture carries x/y + ease.
+    return updateMotionPathKeyframe(script, target, percentage, properties, ease) ?? script;
+  }
 
   // Array-form keyframes (`keyframes: [{x,y}, ...]`) carry no explicit percentages
-  // — GSAP distributes them evenly, and the runtime read assigns even percentages
-  // (0, 100/(n-1), …). Map the percentage back to an array index and overwrite that
+  // — GSAP ends step i of n at its cumulative share (getObjectArrayKeyframeTiming).
+  // Map the percentage back to an array index and overwrite that
   // element in place (preserving the array form). Without this the function bailed
   // on the ObjectExpression check, so dragging a motion-path node on an array-form
   // tween committed nothing (server no-op).
@@ -821,27 +1403,9 @@ export function updateKeyframeInScript(
   const match = findKfPropByPct(kfPropNode.value, percentage);
   if (!match) return script;
 
-  const ms = new MagicString(script);
-  // MERGE the edited props into the existing keyframe, preserving properties already
-  // keyframed at this percentage (z, transformPerspective, rotation, …). A whole-value
-  // overwrite DROPS every prop not in this edit — e.g. editing rotationY at the 0%
-  // keyframe would strip z / transformPerspective, so the lens then animates from 0 and
-  // the element pops. Mirrors addKeyframeToScript's merge-into-existing branch.
-  if (match.prop.value?.type === "ObjectExpression") {
-    for (const [k, v] of Object.entries(properties)) {
-      upsertProp(ms, match.prop.value, k, v);
-    }
-    if (ease !== undefined) upsertProp(ms, match.prop.value, "ease", ease);
-  } else {
-    const record: Record<string, number | string> = { ...properties };
-    if (ease) record.ease = ease;
-    ms.overwrite(match.prop.value.start, match.prop.value.end, recordToCode(record));
-  }
-  return ms.toString();
+  return updateObjectKeyframe(script, match.prop, properties, ease);
 }
 
-// ponytail: even-spacing index map; if array keyframes ever carry per-element
-// `duration`, switch to matching the closest cumulative position.
 function updateArrayKeyframeByPct(
   script: string,
   arrayNode: Node,
@@ -852,13 +1416,18 @@ function updateArrayKeyframeByPct(
   const elements = ((arrayNode.elements ?? []) as Array<Node | null>).filter(
     (el): el is Node => !!el && el.type === "ObjectExpression",
   );
-  const n = elements.length;
-  if (n === 0) return script;
-  const idx = n > 1 ? Math.round((percentage / 100) * (n - 1)) : 0;
-  const el = elements[Math.max(0, Math.min(n - 1, idx))];
+  if (elements.length === 0) return script;
+  const records = elements.map((element) => valueNodeToRecord(element, script));
+  const idx = findObjectArrayKeyframeIndex(
+    records.map((record) => record.duration),
+    percentage,
+    { fallbackToNearest: true },
+  );
+  if (idx === null) return script;
+  const el = elements[idx];
   if (!el) return script;
   const merged: Record<string, number | string> = {
-    ...valueNodeToRecord(el, script),
+    ...records[idx],
     ...properties,
   };
   if (ease) merged.ease = ease;
@@ -927,33 +1496,43 @@ function locateWithKeyframes(
   // Converting from()/fromTo() to to() rewrites the content-derived id; match
   // recast's locateAnimationWithFallback by remapping the method segment.
   const convertedId = animationId.replace(/-from-|-fromTo-/, "-to-");
-  const target =
-    parsed.located.find((l) => l.id === animationId) ??
-    parsed.located.find((l) => l.id === convertedId);
-  if (!target) return null;
+  const target = locateTween(parsed, animationId) ?? locateTween(parsed, convertedId);
+  if (!target || target.animation.hasUnresolvedKeyframes) return null;
   const kfPropNode = findPropertyNode(target.call.varsArg, "keyframes");
   if (!kfPropNode || kfPropNode.value?.type !== "ObjectExpression") return null;
   return { script, parsed, target, kfNode: kfPropNode.value };
 }
 
 /** Locate a tween's keyframes object, converting a flat tween first if absent. */
-// Array-form keyframes (`keyframes: [{x,y}, …]`) → even-percentage object form
-// (`{ "0%": {…}, "33.3%": {…}, … }`). Inserting a keyframe needs percentage keys,
-// which an even array can't host. Runtime-identical; mirrors the recast path.
+// Array-form keyframes → percentage-object form. Duration-authored entries use
+// cumulative positions; duration metadata moves to the outer tween.
 function convertArrayKeyframesToObject(script: string, target: Node): string {
   const kfPropNode = findPropertyNode(target.call.varsArg, "keyframes");
   if (!kfPropNode || kfPropNode.value?.type !== "ArrayExpression") return script;
   const els = ((kfPropNode.value.elements ?? []) as Array<Node | null>).filter(
     (el): el is Node => !!el && el.type === "ObjectExpression",
   );
-  const n = els.length;
-  if (n === 0) return script;
+  if (els.length === 0) return script;
+  const records = els.map((element) => valueNodeToRecord(element, script));
+  const outerDuration = valueNodeToRecord(target.call.varsArg, script).duration;
+  const timing = getCompatibleObjectArrayKeyframeTiming(
+    records.map((record) => record.duration),
+    outerDuration,
+  );
+  if (!timing) return script;
   const entries = els.map((el, i) => {
-    const pct = n > 1 ? Math.round((i / (n - 1)) * 1000) / 10 : 0;
-    return `${JSON.stringify(`${pct}%`)}: ${script.slice(el.start, el.end)}`;
+    const { duration: _duration, ...record } = records[i]!;
+    return `${scriptJson(plainPercentKey(timing.percentages[i]!))}: ${recordToCode(record)}`;
   });
   const ms = new MagicString(script);
-  ms.overwrite(kfPropNode.value.start, kfPropNode.value.end, `{ ${entries.join(", ")} }`);
+  ms.overwrite(
+    kfPropNode.value.start,
+    kfPropNode.value.end,
+    `{ ${entries.join(", ")}, easeEach: "none" }`,
+  );
+  if (findPropertyNode(target.call.varsArg, "duration") === undefined) {
+    upsertProp(ms, target.call.varsArg, "duration", timing.totalDuration);
+  }
   return ms.toString();
 }
 
@@ -965,8 +1544,8 @@ function ensureKeyframesNode(
   if (direct) return direct;
 
   const parsed = parseGsapScriptAcornForWrite(script);
-  const target = parsed?.located.find((l) => l.id === animationId);
-  if (!target) return null;
+  const target = locateTween(parsed, animationId);
+  if (!target || target.animation.hasUnresolvedKeyframes) return null;
 
   // Array-form keyframes → normalize to object form, then re-locate.
   const kfProp = findPropertyNode(target.call.varsArg, "keyframes");
@@ -1046,7 +1625,13 @@ export function addKeyframeToScript(
       ms.overwrite(existing.prop.value.start, existing.prop.value.end, recordToCode(targetRecord));
     }
   } else {
-    insertNewKeyframe(ms, kfNode, percentage, `${percentage}%`, recordToCode(targetRecord));
+    insertNewKeyframe(
+      ms,
+      kfNode,
+      percentage,
+      plainPercentKey(percentage),
+      recordToCode(targetRecord),
+    );
   }
   for (const [prop, rec] of [...endpointOverwrites, ...backfillOverwrites]) {
     ms.overwrite(prop.value.start, prop.value.end, recordToCode(rec));
@@ -1073,10 +1658,9 @@ function insertNewKeyframe(
     }
   }
   if (insertBeforeProp) {
-    ms.appendLeft(insertBeforeProp.start, `${JSON.stringify(pctKey)}: ${valueCode}, `);
+    ms.appendLeft(insertBeforeProp.start, `${scriptJson(pctKey)}: ${valueCode}, `);
   } else {
-    const sep = allProps.length > 0 ? ", " : "";
-    ms.appendLeft(kfNode.end - 1, `${sep}${JSON.stringify(pctKey)}: ${valueCode}`);
+    appendObjectEntry(ms, kfNode, `${scriptJson(pctKey)}: ${valueCode}`);
   }
 }
 
@@ -1103,18 +1687,8 @@ function collapseKeyframesToFlat(
   ms.overwrite(varsNode.start, varsNode.end, `{ ${entries.join(", ")} }`);
 }
 
-/** Implicit tween-relative percentage of array-form keyframe index `i` of `n`
- *  (GSAP distributes array keyframes evenly: 0%, 1/(n-1), …, 100%). */
-function arrayKeyframePct(i: number, n: number): number {
-  return n > 1 ? (i / (n - 1)) * 100 : 0;
-}
-
-// Array-form keyframes (`keyframes: [{x,y}, …]`) carry no explicit percentages —
-// GSAP distributes them evenly. removeKeyframeFromScript only handled the
-// object-form (`keyframes: { "50%": {…} }`), so removing from an array-form tween
-// was a silent no-op (and the downstream hold-sync then stranded an `hf-hold`).
-// Resolve the element by its implicit percentage and splice it out; collapse to a
-// flat tween when fewer than two remain (parity with the object-form path).
+// Resolve an array entry through the parser's cumulative/even timing rule, then
+// splice it out; collapse when fewer than two remain.
 function removeArrayKeyframe(
   ms: MagicString,
   varsArg: Node,
@@ -1125,19 +1699,13 @@ function removeArrayKeyframe(
   const elements: Node[] = (arrNode.elements ?? []).filter(
     (e: Node | null): e is Node => !!e && e.type === "ObjectExpression",
   );
-  const n = elements.length;
-  if (n === 0) return false;
-
-  let matchIdx = -1;
-  let bestDist = Number.POSITIVE_INFINITY;
-  for (let i = 0; i < n; i++) {
-    const dist = Math.abs(arrayKeyframePct(i, n) - percentage);
-    if (dist <= PCT_TOLERANCE && dist < bestDist) {
-      matchIdx = i;
-      bestDist = dist;
-    }
-  }
-  if (matchIdx === -1) return false;
+  if (elements.length === 0) return false;
+  const records = elements.map((element) => valueNodeToRecord(element, script));
+  const matchIdx = findObjectArrayKeyframeIndex(
+    records.map((record) => record.duration),
+    percentage,
+  );
+  if (matchIdx === null) return false;
 
   const remaining = elements.filter((_, i) => i !== matchIdx);
   if (remaining.length < 2) {
@@ -1157,8 +1725,8 @@ export function removeKeyframeFromScript(
 ): string {
   const parsed = parseGsapScriptAcornForWrite(script);
   if (!parsed) return script;
-  const target = parsed.located.find((l) => l.id === animationId);
-  if (!target) return script;
+  const target = locateTween(parsed, animationId);
+  if (!target || target.animation.hasUnresolvedKeyframes) return script;
 
   const kfPropNode = findPropertyNode(target.call.varsArg, "keyframes");
   if (!kfPropNode) return script;
@@ -1198,10 +1766,9 @@ export function removeKeyframeFromScript(
 /**
  * Retime a keyframe: move the keyframe at `fromPercentage` to `toPercentage`,
  * PRESERVING its properties and per-keyframe ease (the Studio "Move to Playhead"
- * gesture). Re-sorts keyframes by percentage. If a keyframe already exists at
- * `toPercentage`, it is overwritten by the moved one (no duplicate). No-op when
- * the animation/keyframe isn't found, the tween has no object-form keyframes, or
- * the move resolves onto the same keyframe.
+ * gesture). Re-sorts keyframes by percentage. No-op when the animation/keyframe
+ * isn't found, the tween has no object-form keyframes, the move resolves onto the
+ * same keyframe, or the destination is occupied.
  */
 export function moveKeyframeInScript(
   script: string,
@@ -1223,18 +1790,18 @@ export function moveKeyframeInScript(
   // retime, because findKfPropByPct resolves the destination back onto the
   // from-keyframe — so a deliberate 1% drag committed nothing.
   if (Math.abs(fromPercentage - toPercentage) < MOVE_NOOP_EPSILON_PCT) return src;
-  // A destination keyframe is only a real collision (overwrite) when it's a
-  // DIFFERENT keyframe; resolving back onto the from-keyframe is not.
+  // Never overwrite another authored keyframe. Resolving the destination back
+  // onto the source keyframe is not a collision (the tolerance is intentionally
+  // wider than MOVE_NOOP_EPSILON_PCT).
   const dest = findKfPropByPct(kfNode, toPercentage);
-  const collision = dest && dest.prop !== match.prop ? dest : null;
+  if (dest && dest.prop !== match.prop) return script;
 
-  // Rebuild the keyframes object: drop the moved keyframe (and any keyframe at
-  // the destination it overwrites), re-key the moved record to toPercentage,
-  // then re-sort. recordToCode round-trips properties + per-keyframe ease + _auto.
+  // Rebuild the keyframes object: drop the moved keyframe, re-key the moved
+  // record to toPercentage, then re-sort. recordToCode round-trips properties +
+  // per-keyframe ease + _auto.
   const entries: Array<{ pct: number; record: Record<string, number | string> }> = [];
   for (const prop of percentagePropsOf(kfNode)) {
     if (prop === match.prop) continue;
-    if (collision && prop === collision.prop) continue;
     const pct = percentageFromKey(propKeyName(prop) ?? "");
     if (Number.isNaN(pct)) continue;
     entries.push({ pct, record: valueNodeToRecord(prop.value, src) });
@@ -1242,9 +1809,14 @@ export function moveKeyframeInScript(
   entries.push({ pct: toPercentage, record: valueNodeToRecord(match.prop.value, src) });
   entries.sort((a, b) => a.pct - b.pct);
 
-  const body = entries
-    .map((e) => `${JSON.stringify(`${e.pct}%`)}: ${recordToCode(e.record)}`)
-    .join(", ");
+  const pctProps = new Set(percentagePropsOf(kfNode));
+  const kept = (kfNode.properties ?? [])
+    .filter((p: Node) => !pctProps.has(p))
+    .map((p: Node) => src.slice(p.start, p.end));
+  const body = [
+    ...entries.map((e) => `${scriptJson(plainPercentKey(e.pct))}: ${recordToCode(e.record)}`),
+    ...kept,
+  ].join(", ");
   const ms = new MagicString(src);
   ms.overwrite(kfNode.start, kfNode.end, `{ ${body} }`);
   return ms.toString();
@@ -1289,9 +1861,11 @@ export function resizeKeyframedTweenInScript(
 
   const ms = new MagicString(src);
   for (const { keyNode, to } of edits) {
-    ms.overwrite(keyNode.start, keyNode.end, JSON.stringify(`${to}%`));
+    ms.overwrite(keyNode.start, keyNode.end, scriptJson(plainPercentKey(to)));
   }
   overwritePosition(ms, target.call, newPosition);
+  // Resizing is an explicit duration-authoring gesture. Promote GSAP's implicit
+  // default to source so the dragged window is the window that plays.
   upsertProp(ms, target.call.varsArg, "duration", newDuration);
   return ms.toString();
 }
@@ -1304,7 +1878,7 @@ export function removePropertyFromAnimation(
 ): string {
   const parsed = parseGsapScriptAcornForWrite(script);
   if (!parsed) return script;
-  const target = parsed.located.find((l) => l.id === animationId);
+  const target = locateTween(parsed, animationId);
   if (!target) return script;
   const { call } = target;
   const objNode = from ? (call.method === "fromTo" ? call.fromArg : null) : call.varsArg;
@@ -1326,7 +1900,7 @@ export function removePropertyFromAnimation(
 export function removeAllKeyframesFromScript(script: string, animationId: string): string {
   const parsed = parseGsapScriptAcornForWrite(script);
   if (!parsed) return script;
-  const target = parsed.located.find((l) => l.id === animationId);
+  const target = locateTween(parsed, animationId);
   if (!target) return script;
   const kfs = target.animation.keyframes?.keyframes;
   if (!kfs || kfs.length === 0) return script;
@@ -1393,7 +1967,7 @@ function buildKeyframesVarsCode(
 ): string {
   const fromEntries = Object.entries(fromProps).map(([k, v]) => `${safeKey(k)}: ${valueToCode(v)}`);
   const toEntries = Object.entries(toProps).map(([k, v]) => `${safeKey(k)}: ${valueToCode(v)}`);
-  const easeEntry = animation.ease ? `, easeEach: ${JSON.stringify(animation.ease)}` : "";
+  const easeEntry = animation.ease ? `, easeEach: ${valueToCode(animation.ease)}` : "";
   const kfCode = `{ "0%": { ${fromEntries.join(", ")} }, "100%": { ${toEntries.join(", ")} }${easeEntry} }`;
   // Preserve every non-editable key (duration/delay/callbacks/stagger/yoyo/…)
   // verbatim from source — rebuilding from the animation object alone dropped
@@ -1423,10 +1997,10 @@ export function convertToKeyframesFromScript(
 ): string {
   const parsed = parseGsapScriptAcornForWrite(script);
   if (!parsed) return script;
-  const target = parsed.located.find((l) => l.id === animationId);
+  const target = locateTween(parsed, animationId);
   if (!target) return script;
   const { animation, call } = target;
-  if (animation.keyframes) return script;
+  if (authorsKeyframes(animation)) return script;
   const isSet = call.method === "set";
 
   const { fromProps, toProps } = resolveConversionProps(animation, resolvedFromValues);
@@ -1482,13 +2056,13 @@ function buildKeyframeObjectCode(
   }>,
   easeEach?: string,
 ): string {
-  const entries = keyframes.map((kf) => {
+  const entries = mergePercentageKeyframes(keyframes).map((kf) => {
     const props = Object.entries(kf.properties).map(([k, v]) => `${safeKey(k)}: ${valueToCode(v)}`);
-    if (kf.ease) props.push(`ease: ${JSON.stringify(kf.ease)}`);
+    if (kf.ease) props.push(`ease: ${valueToCode(kf.ease)}`);
     if (kf.auto) props.push(`_auto: 1`);
-    return `${JSON.stringify(`${kf.percentage}%`)}: { ${props.join(", ")} }`;
+    return `${scriptJson(plainPercentKey(kf.percentage))}: { ${props.join(", ")} }`;
   });
-  if (easeEach) entries.push(`easeEach: ${JSON.stringify(easeEach)}`);
+  if (easeEach) entries.push(`easeEach: ${valueToCode(easeEach)}`);
   return `{ ${entries.join(", ")} }`;
 }
 
@@ -1515,7 +2089,7 @@ export function materializeKeyframesFromScript(
   if (keyframes.length === 0) return script;
   const parsed = parseGsapScriptAcornForWrite(script);
   if (!parsed) return script;
-  const target = parsed.located.find((l) => l.id === animationId);
+  const target = locateTween(parsed, animationId);
   if (!target) return script;
 
   const { call } = target;
@@ -1525,19 +2099,18 @@ export function materializeKeyframesFromScript(
 
   if (resolvedSelector) {
     const selectorArg = call.node.arguments[0];
-    if (selectorArg)
-      ms.overwrite(selectorArg.start, selectorArg.end, JSON.stringify(resolvedSelector));
+    if (selectorArg) ms.overwrite(selectorArg.start, selectorArg.end, scriptJson(resolvedSelector));
   }
 
   const kfProp = findPropertyNode(call.varsArg, "keyframes");
   if (kfProp) {
-    ms.overwrite(kfProp.value.start, kfProp.value.end, kfObjCode);
+    overwritePropValue(ms, kfProp, kfObjCode);
   } else if (call.varsArg?.type === "ObjectExpression") {
     const vars = call.varsArg;
     if (vars.properties.length > 0) {
       ms.prependLeft(vars.properties[0].start, `keyframes: ${kfObjCode}, `);
     } else {
-      ms.appendLeft(vars.end - 1, `keyframes: ${kfObjCode}`);
+      appendObjectEntry(ms, vars, `keyframes: ${kfObjCode}`);
     }
   }
 
@@ -1547,6 +2120,54 @@ export function materializeKeyframesFromScript(
     removeProp(ms, eachProp, allProps);
   }
 
+  return ms.toString();
+}
+
+/**
+ * Rewrites a tween as `to()` with these keyframes where it stands: the call keeps its place in the
+ * script and its position argument, so a tween placed after it ('>', '<', '+=', none) stays put.
+ */
+export function replaceTweenWithKeyframesInScript(
+  script: string,
+  animationId: string,
+  edit: {
+    targetSelector: string;
+    position: number;
+    duration: number;
+    keyframes: Array<{
+      percentage: number;
+      properties: Record<string, number | string>;
+      ease?: string;
+      auto?: boolean;
+    }>;
+    ease?: string;
+    easeEach?: string;
+  },
+): string | null {
+  const parsed = parseGsapScriptAcornForWrite(script);
+  const target = locateTween(parsed, animationId);
+  const call = target?.call;
+  if (!target || call?.varsArg?.type !== "ObjectExpression") return null;
+  const { animation } = target;
+  if (animation.method !== "to" && animation.method !== "from" && animation.method !== "fromTo")
+    return null;
+  const ms = new MagicString(script);
+  const start = animation.resolvedStart ?? animation.position;
+  const moved = typeof start !== "number" || Math.abs(start - edit.position) > 5e-4;
+  const kept = preservedVarsEntries(call.varsArg, script).filter(
+    (e) => !/^\s*duration\s*:/.test(e) && !(moved && /^\s*delay\s*:/.test(e)),
+  );
+  const sorted = [...edit.keyframes].sort((a, b) => a.percentage - b.percentage);
+  const parts = [`keyframes: ${buildKeyframeObjectCode(sorted, edit.easeEach)}`, ...kept];
+  parts.push(`duration: ${valueToCode(edit.duration)}`);
+  if (edit.ease) parts.push(`ease: ${valueToCode(edit.ease)}`);
+  if (animation.hasUnresolvedSelector || animation.targetSelector !== edit.targetSelector) {
+    const selectorArg = call.node.arguments[0];
+    ms.overwrite(selectorArg.start, selectorArg.end, scriptJson(edit.targetSelector));
+  }
+  convertMethodToTo(ms, animation, call, call.varsArg);
+  overwriteVarsArg(ms, call, `{ ${parts.join(", ")} }`);
+  if (moved) overwritePosition(ms, call, edit.position);
   return ms.toString();
 }
 
@@ -1575,8 +2196,8 @@ export function addAnimationWithKeyframesToScript(
   const sorted = [...keyframes].sort((a, b) => a.percentage - b.percentage);
   const kfObjCode = buildKeyframeObjectCode(sorted, easeEach);
   const varParts = [`keyframes: ${kfObjCode}`, `duration: ${valueToCode(duration)}`];
-  if (ease) varParts.push(`ease: ${JSON.stringify(ease)}`);
-  const stmtCode = `${parsed.timelineVar}.to(${JSON.stringify(targetSelector)}, { ${varParts.join(", ")} }, ${valueToCode(position)});`;
+  if (ease) varParts.push(`ease: ${valueToCode(ease)}`);
+  const stmtCode = `${parsed.timelineVar}.to(${scriptJson(targetSelector)}, { ${varParts.join(", ")} }, ${valueToCode(position)});`;
 
   const ms = new MagicString(script);
   ms.appendLeft(insertionPoint, "\n" + stmtCode);
@@ -1680,7 +2301,8 @@ function addGroupAnimToScript(
       pos,
       anim.duration ?? 0.5,
       groupKeyframes,
-      anim.keyframes.easeEach ?? anim.ease,
+      anim.keyframes.ease ?? anim.ease,
+      anim.keyframes.easeEach,
     );
   }
   const groupProperties = filterGroupProperties(anim.properties, propSet);
@@ -1712,9 +2334,10 @@ export function splitIntoPropertyGroupsFromScript(
 ): { script: string; ids: string[] } {
   const parsed = parseGsapScriptAcornForWrite(script);
   if (!parsed) return { script, ids: [animationId] };
-  const target = parsed.located.find((l) => l.id === animationId);
+  const target = locateTween(parsed, animationId);
   if (!target) return { script, ids: [animationId] };
   const { animation } = target;
+  if (animation.hasUnresolvedKeyframes) return { script, ids: [animationId] };
 
   const allPropKeys = collectPropertyKeys(animation);
   const groupProps = partitionPropertyGroups(allPropKeys);
@@ -1789,7 +2412,13 @@ export function addLabelToScript(script: string, name: string, position: number)
     const ms = new MagicString(script);
     const posArg = existing.expression.arguments?.[1];
     if (posArg) ms.overwrite(posArg.start, posArg.end, valueToCode(position));
-    else ms.appendLeft(existing.expression.end - 1, `, ${valueToCode(position)}`);
+    else {
+      const nameArg = existing.expression.arguments?.[0];
+      const insertAt = nameArg
+        ? callFirstArgEnd(script, existing.expression, nameArg)
+        : existing.expression.end - 1;
+      ms.appendRight(insertAt, `, ${valueToCode(position)}`);
+    }
     return ms.toString();
   }
 
@@ -1797,7 +2426,7 @@ export function addLabelToScript(script: string, name: string, position: number)
   if (insertionPoint === null) return script;
 
   const ms = new MagicString(script);
-  const labelCode = `${parsed.timelineVar}.addLabel(${JSON.stringify(name)}, ${valueToCode(position)});`;
+  const labelCode = `${parsed.timelineVar}.addLabel(${scriptJson(name)}, ${valueToCode(position)});`;
   ms.appendLeft(insertionPoint, "\n" + labelCode);
   return ms.toString();
 }
@@ -1955,8 +2584,8 @@ export function setArcPathInScript(
 ): string {
   const parsed = parseGsapScriptAcornForWrite(script);
   if (!parsed) return script;
-  const target = parsed.located.find((l) => l.id === animationId);
-  if (!target) return script;
+  const target = locateTween(parsed, animationId);
+  if (!target || target.animation.hasUnresolvedKeyframes) return script;
   const ms = new MagicString(script);
   const handled = config.enabled
     ? enableArcPath(ms, target.call, target.animation, config)
@@ -1972,7 +2601,7 @@ export function updateArcSegmentInScript(
 ): string {
   const parsed = parseGsapScriptAcornForWrite(script);
   if (!parsed) return script;
-  const target = parsed.located.find((l) => l.id === animationId);
+  const target = locateTween(parsed, animationId);
   if (!target) return script;
 
   const { call, animation } = target;
@@ -2001,6 +2630,105 @@ export function updateArcSegmentInScript(
   return ms.toString();
 }
 
+function hasCubicSegments(segments: ArcPathSegment[]): boolean {
+  return segments.some((segment) => segment.cp1 != null || segment.cp2 != null);
+}
+
+function writeMotionPathValue(
+  script: string,
+  target: ParsedGsapAcornForWrite["located"][number],
+  waypoints: Array<{ x: number; y: number }>,
+  segments: ArcPathSegment[],
+  autoRotate: boolean | number,
+): string {
+  const motionPath = findPropertyNode(target.call.varsArg, "motionPath");
+  if (!motionPath) return script;
+  const code = buildMotionPathObjectCode({ waypoints, segments, autoRotate });
+  const ms = new MagicString(script);
+  ms.overwrite(motionPath.value.start, motionPath.value.end, code);
+  return ms.toString();
+}
+
+export function updateMotionPathPointInScript(
+  script: string,
+  animationId: string,
+  pointIndex: number,
+  point: { x: number; y: number },
+): string {
+  const parsed = parseGsapScriptAcornForWrite(script);
+  const target = locateTween(parsed, animationId);
+  if (!target?.animation.arcPath?.enabled) return script;
+  const waypoints = extractArcWaypoints(target.animation);
+  if (waypoints.length < 2 || pointIndex < 0 || pointIndex >= waypoints.length) return script;
+  const next = waypoints.map((waypoint, index) => (index === pointIndex ? { ...point } : waypoint));
+  return writeMotionPathValue(
+    script,
+    target,
+    next,
+    target.animation.arcPath.segments,
+    target.animation.arcPath.autoRotate,
+  );
+}
+
+export function addMotionPathPointInScript(
+  script: string,
+  animationId: string,
+  index: number,
+  point: { x: number; y: number },
+): string {
+  const parsed = parseGsapScriptAcornForWrite(script);
+  const target = locateTween(parsed, animationId);
+  const arc = target?.animation.arcPath;
+  if (!target || !arc?.enabled || hasCubicSegments(arc.segments)) return script;
+  const waypoints = extractArcWaypoints(target.animation);
+  if (index < 1 || index > waypoints.length - 1) return script;
+  const segments = [...arc.segments];
+  waypoints.splice(index, 0, { ...point });
+  segments.splice(index - 1, 0, { curviness: segments[index - 1]?.curviness ?? 1 });
+  return writeMotionPathValue(script, target, waypoints, segments, arc.autoRotate);
+}
+
+export function removeMotionPathPointInScript(
+  script: string,
+  animationId: string,
+  index: number,
+): string {
+  const parsed = parseGsapScriptAcornForWrite(script);
+  const target = locateTween(parsed, animationId);
+  const arc = target?.animation.arcPath;
+  if (!target || !arc?.enabled || hasCubicSegments(arc.segments)) return script;
+  const waypoints = extractArcWaypoints(target.animation);
+  if (waypoints.length <= 2 || index < 0 || index >= waypoints.length) return script;
+  const segments = [...arc.segments];
+  waypoints.splice(index, 1);
+  segments.splice(Math.min(index, segments.length - 1), 1);
+  return writeMotionPathValue(script, target, waypoints, segments, arc.autoRotate);
+}
+
+export function addMotionPathToScript(
+  script: string,
+  targetSelector: string,
+  position: number,
+  duration: number,
+  point: { x: number; y: number },
+  ease = "power1.inOut",
+): { script: string; id: string | null } {
+  const motionPath = buildMotionPathObjectCode({
+    waypoints: [{ x: 0, y: 0 }, { ...point }],
+    segments: [{ curviness: 1 }],
+    autoRotate: false,
+  });
+  const result = addAnimationToScript(script, {
+    targetSelector,
+    method: "to",
+    position,
+    duration,
+    ease,
+    properties: { motionPath: `__raw:${motionPath}` },
+  });
+  return { script: result.script, id: result.id || null };
+}
+
 export function removeArcPathFromScript(script: string, animationId: string): string {
   return setArcPathInScript(script, animationId, {
     enabled: false,
@@ -2010,23 +2738,6 @@ export function removeArcPathFromScript(script: string, animationId: string): st
 }
 
 // ── splitAnimationsInScript helpers ──────────────────────────────────────────
-
-/** Overwrite the selector (first arg) of a tween call. */
-function updateAnimationSelectorInScript(
-  script: string,
-  animationId: string,
-  newSelector: string,
-): string {
-  const parsed = parseGsapScriptAcornForWrite(script);
-  if (!parsed) return script;
-  const target = parsed.located.find((l) => l.id === animationId);
-  if (!target) return script;
-  const selectorArg = target.call.node.arguments?.[0];
-  if (!selectorArg) return script;
-  const ms = new MagicString(script);
-  ms.overwrite(selectorArg.start, selectorArg.end, JSON.stringify(newSelector));
-  return ms.toString();
-}
 
 /**
  * Insert a `tl.set()` call immediately after the timeline declaration
@@ -2043,12 +2754,13 @@ function insertInheritedStateSetInScript(
   const props = Object.entries(properties)
     .map(([k, v]) => `${safeKey(k)}: ${valueToCode(v)}`)
     .join(", ");
-  const code = `${parsed.timelineVar}.set(${JSON.stringify(selector)}, { ${props} }, ${position});`;
+  const code = `${parsed.timelineVar}.set(${scriptJson(selector)}, { ${props} }, ${position});`;
   const ms = new MagicString(script);
   const tlDecl = findTimelineDeclarationStatement(parsed.ast, parsed.timelineVar);
   const firstLocated = parsed.located[0];
   if (tlDecl) {
-    ms.appendLeft(tlDecl.end, "\n" + code);
+    const ownLineEnd = script[tlDecl.end] === "\n" ? "" : "\n";
+    ms.appendLeft(tlDecl.end, "\n" + code + ownLineEnd);
   } else if (firstLocated) {
     const firstCall = firstLocated.call;
     const exprStmt = findEnclosingExpressionStatement(firstCall.ancestors);
@@ -2060,145 +2772,110 @@ function insertInheritedStateSetInScript(
   return ms.toString();
 }
 
-/**
- * Compute, in forward (timeline) order, the inherited-props baseline available
- * BEFORE each matching tween, plus the final cumulative state at the split point.
- * A tween contributes to later baselines when it ends at/before the split (full
- * props or last keyframe), spans the split via keyframes (kfs at/before split),
- * or spans the split as a flat tween (its interpolated midpoint). Decoupled from
- * the reverse write loop so the spanning-tween midpoint reads earlier tweens.
- */
-// fallow-ignore-next-line complexity
-function computeForwardBaselines(
-  matching: GsapAnimation[],
-  splitTime: number,
-): { before: Array<Record<string, number | string>>; final: Record<string, number | string> } {
-  const before: Array<Record<string, number | string>> = [];
-  const acc: Record<string, number | string> = {};
-  for (const anim of matching) {
-    before.push({ ...acc });
-    const pos = typeof anim.position === "number" ? anim.position : 0;
-    const dur = anim.duration ?? 0;
-    const animEnd = pos + dur;
-
-    if (anim.keyframes) {
-      const kfs = anim.keyframes.keyframes;
-      if (pos >= splitTime) {
-        // Moves wholly to the new element — contributes nothing to the baseline.
-      } else if (animEnd > splitTime) {
-        for (const kf of kfs) {
-          const kfTime = pos + (kf.percentage / 100) * dur;
-          if (kfTime <= splitTime) {
-            for (const [k, v] of Object.entries(kf.properties)) acc[k] = v;
-          }
-        }
-      } else {
-        const lastKf = kfs[kfs.length - 1];
-        if (lastKf) {
-          for (const [k, v] of Object.entries(lastKf.properties)) acc[k] = v;
-        }
-      }
-      continue;
-    }
-
-    if (animEnd <= splitTime) {
-      for (const [k, v] of Object.entries(anim.properties)) acc[k] = v;
-      continue;
-    }
-
-    if (pos >= splitTime) continue;
-
-    // Flat tween spanning the split — its midpoint becomes the inherited value.
-    const progress = dur > 0 ? (splitTime - pos) / dur : 0;
-    const fromSource = anim.fromProperties ?? acc;
-    for (const [k, v] of Object.entries(anim.properties)) {
-      if (typeof v !== "number") {
-        acc[k] = v;
-        continue;
-      }
-      const fromVal = typeof fromSource[k] === "number" ? (fromSource[k] as number) : 0;
-      acc[k] = fromVal + (v - fromVal) * progress;
-    }
-  }
-  return { before, final: { ...acc } };
+function removeStudioHoldSets(script: string, parsed: ParsedGsapAcornForWrite): string {
+  const staleHolds = parsed.located.filter((entry) => isStudioHoldSet(entry.animation));
+  if (staleHolds.length === 0) return script;
+  const ms = new MagicString(script);
+  for (const hold of staleHolds) removeCallFromMagicString(ms, hold.call, script);
+  return ms.toString();
 }
 
-// Split one tween that straddles the split point: trim the original to the
-// first half (interpolated midpoint as its new end) and add a fromTo for the
-// second half on the new element. `fromSource` is the forward baseline.
-function buildSpanningSplit(
-  result: string,
-  anim: GsapAnimation,
-  pos: number,
-  dur: number,
-  fromSource: Record<string, number | string>,
-  ctx: { splitTime: number; newSelector: string; newElementStart: number },
-): string {
-  const progress = dur > 0 ? (ctx.splitTime - pos) / dur : 0;
-  const midProps: Record<string, number | string> = {};
-  for (const [k, v] of Object.entries(anim.properties)) {
-    if (typeof v !== "number") {
-      midProps[k] = v;
-      continue;
-    }
-    const fromVal = typeof fromSource[k] === "number" ? (fromSource[k] as number) : 0;
-    midProps[k] = fromVal + (v - fromVal) * progress;
+/** Acorn-native, byte-preserving hold synchronization used after mutations. */
+export function syncPositionHoldsBeforeKeyframes(script: string, previous?: string): string {
+  const parsed = parseGsapScriptAcornForWrite(script);
+  if (!parsed) return script;
+  const tweensOf = (text: string) =>
+    parseGsapScriptAcornForWrite(text)?.located.map((entry) => entry.animation) ?? null;
+  const scope = holdScope(
+    parsed.located.map((entry) => entry.animation),
+    previous === undefined ? null : tweensOf(previous),
+  );
+  let result = removeStudioHoldSets(script, parsed);
+  const current = parseGsapScriptAcornForWrite(result);
+  if (!current) return result;
+  const animations = current.located.map((entry) => entry.animation);
+  for (const animation of animations) {
+    const position = keyframeHoldForAnimation(animation, animations, scope);
+    if (!position) continue;
+    result = insertInheritedStateSetInScript(result, animation.targetSelector, 0, {
+      ...position,
+      data: STUDIO_HOLD_MARKER,
+    });
   }
-  const trimmed = updateAnimationInScript(result, anim.id, {
-    duration: ctx.splitTime - pos,
-    properties: midProps,
+  return result;
+}
+
+const roundPct = (pct: number) => Math.round(pct * 1000) / 1000;
+
+const LINEAR_RUN = new Set(["none", "linear"]);
+// ponytail: any .add( .duration( repeat: or yoyo: in the script skips the trim, classList.add included.
+const PLACED_BY_TIMELINE =
+  /\.(?:add|addLabel|addPause|call|repeat|yoyo|duration|timeScale)\s*\(|\b(?:repeat|yoyo)\s*:/;
+
+/** A percentage keyframe list whose timing is known and whose run is linear, so a trim keeps its render. */
+function linearPercentageKeys(animation: GsapAnimation) {
+  const data = animation.keyframes;
+  if (data?.format !== "percentage" || data.fromMotionPath || animation.arcPath) return null;
+  if (animation.durationUnresolved || !LINEAR_RUN.has(animation.ease || "none")) return null;
+  return data.keyframes;
+}
+
+const loops = (animation: GsapAnimation) =>
+  Boolean(animation.extras?.repeat || animation.extras?.yoyo);
+
+function trimmableKeyframes(animation: GsapAnimation) {
+  const keyframes = loops(animation) ? null : linearPercentageKeys(animation);
+  const { duration, position } = animation;
+  if (!keyframes || typeof position !== "number" || typeof duration !== "number") return null;
+  return duration > 0 ? { keyframes, duration, position } : null;
+}
+
+/** The keyless tail of a keyframe tween, as the remap that ends it on its last key; null when it has none. */
+function trailingSpanTrim(animation: GsapAnimation) {
+  const tween = trimmableKeyframes(animation);
+  if (!tween) return null;
+  const last = Math.max(...tween.keyframes.map((keyframe) => keyframe.percentage));
+  if (tween.keyframes.length < 2 || !(last > 0) || last >= 99.999) return null;
+  return {
+    position: tween.position,
+    duration: Math.round(tween.duration * last * 10) / 1000,
+    pctRemap: tween.keyframes.map(({ percentage: from }) => ({
+      from,
+      to: roundPct((from / last) * 100),
+    })),
+  };
+}
+
+/** GSAP 3.15 stretches a keyframe tween that stops short of 100% on its first render, unlike once played:
+ *  each tween this mutation wrote or edited ends on its last key instead. Tweens it left alone keep their tail. */
+export function trimTrailingKeyframeSpans(previous: string, script: string): string {
+  if (script === previous) return script;
+  const located = parseGsapScriptAcornForWrite(script)?.located ?? [];
+  // A shorter tween moves what is placed after its end ("+=", ">", no position, add/call/addLabel).
+  const placedAfter = ({ animation: a }: { animation: GsapAnimation }) =>
+    !a.global && (a.implicitPosition || typeof a.position !== "number");
+  if (PLACED_BY_TIMELINE.test(script) || located.some(placedAfter)) return script;
+  const trims = located.flatMap((entry) => {
+    const trim = trailingSpanTrim(entry.animation);
+    return trim ? [{ entry, trim }] : [];
   });
-  return addAnimationToScript(trimmed, {
-    targetSelector: ctx.newSelector,
-    method: "fromTo",
-    position: ctx.newElementStart,
-    duration: pos + dur - ctx.splitTime,
-    properties: { ...anim.properties },
-    fromProperties: { ...midProps },
-    ease: anim.ease,
-    extras: anim.extras,
-  }).script;
-}
-
-type SplitCtx = {
-  splitTime: number;
-  originalSelector: string;
-  newSelector: string;
-  newElementStart: number;
-};
-
-// Decide what one matching tween does at the split point: move to the new
-// element (wholly after), stay (wholly before / keyframes before), get skipped
-// (keyframes spanning), or get interpolated in half (spanning). Returns the
-// updated script; pushes any skip reason into `skippedSelectors`.
-function applyTweenSplit(
-  result: string,
-  anim: GsapAnimation,
-  baselineBefore: Record<string, number | string>,
-  ctx: SplitCtx,
-  skippedSelectors: string[],
-): string {
-  const pos = typeof anim.position === "number" ? anim.position : 0;
-  const dur = anim.duration ?? 0;
-  const animEnd = pos + dur;
-
-  if (anim.keyframes) {
-    if (pos >= ctx.splitTime)
-      return updateAnimationSelectorInScript(result, anim.id, ctx.newSelector);
-    if (animEnd > ctx.splitTime) {
-      skippedSelectors.push(`${ctx.originalSelector} (keyframes spanning split)`);
-    }
-    // Inherited-state for kf tweens is handled by computeForwardBaselines.
-    return result;
+  if (!trims.length) return script;
+  const source = (text: string, { call }: { call: TweenCallInfo }) =>
+    `${call.method}${text.slice(call.node.arguments[0]?.start, call.node.end)}`;
+  const previousTweens = parseGsapScriptAcornForWrite(previous)?.located ?? [];
+  const untouched = new Set(previousTweens.map((entry) => source(previous, entry)));
+  let result = script;
+  for (const { entry, trim } of trims) {
+    if (untouched.has(source(script, entry))) continue;
+    result = resizeKeyframedTweenInScript(
+      result,
+      entry.id,
+      trim.position,
+      trim.duration,
+      trim.pctRemap,
+    );
   }
-  // Wholly before the split — kept on the original element.
-  if (animEnd <= ctx.splitTime) return result;
-  // Wholly after — move to the new element.
-  if (pos >= ctx.splitTime)
-    return updateAnimationSelectorInScript(result, anim.id, ctx.newSelector);
-  // Spans the split — interpolate the midpoint from the FORWARD baseline.
-  const fromSource = anim.fromProperties ?? baselineBefore;
-  return buildSpanningSplit(result, anim, pos, dur, fromSource, ctx);
+  return result;
 }
 
 export function splitAnimationsInScript(
@@ -2207,55 +2884,51 @@ export function splitAnimationsInScript(
 ): SplitAnimationsResult {
   const parsed = parseGsapScriptAcornForWrite(script);
   if (!parsed) return { script, skippedSelectors: [] };
-
   const originalSelector = `#${opts.originalId}`;
-  const newSelector = `#${opts.newId}`;
+  const retarget =
+    opts.rightHalfSelector ??
+    ((selector: string) => (selector === originalSelector ? `#${opts.newId}` : null));
 
-  const animations = parsed.located.map((l) => l.animation);
   const skippedSelectors: string[] = [];
-
-  for (const a of animations) {
-    if (a.targetSelector !== originalSelector && a.targetSelector.includes(opts.originalId)) {
-      skippedSelectors.push(a.targetSelector);
-    }
+  const groups = new Map<string, string>();
+  for (const { animation } of parsed.located) {
+    const selector = animation.targetSelector;
+    const next = retarget(selector);
+    if (next !== null) groups.set(selector, next);
+    else if (!opts.rightHalfSelector && selector.includes(opts.originalId))
+      skippedSelectors.push(selector);
   }
-
-  const matching = animations.filter((a) => a.targetSelector === originalSelector);
-  if (matching.length === 0) return { script, skippedSelectors };
 
   let result = script;
-  const newElementStart = opts.splitTime;
+  for (const [selector, next] of groups) {
+    result = splitSelectorTweens(result, selector, next, skippedSelectors);
+  }
+  return { script: result, skippedSelectors };
+}
 
-  // Forward pre-pass: compute the inherited-props baseline available BEFORE each
-  // matching tween, in source/timeline order. The write loop below runs in
-  // REVERSE (so updateAnimationSelectorInScript's selector edits can't shift the
-  // count-based IDs of not-yet-processed tweens), but the spanning-tween midpoint
-  // interpolation needs the baseline from EARLIER tweens — which a reverse
-  // accumulator hasn't seen yet. Decoupling the two fixes the wrong midpoint.
-  const { before: baselineBefore, final: finalInheritedProps } = computeForwardBaselines(
-    matching,
-    opts.splitTime,
+const tweensOn = (script: string, selector: string) =>
+  (parseGsapScriptAcornForWrite(script)?.located ?? []).filter(
+    (l) => l.animation.targetSelector === selector,
   );
 
-  // Reverse iteration: updateAnimationSelectorInScript mutates selectors which
-  // can shift count-based ID suffixes for later animations.
-  const ctx = { splitTime: opts.splitTime, originalSelector, newSelector, newElementStart };
-  for (let i = matching.length - 1; i >= 0; i--) {
-    const anim = matching[i];
-    if (!anim) continue;
-    result = applyTweenSplit(result, anim, baselineBefore[i] ?? {}, ctx, skippedSelectors);
-  }
-
-  if (Object.keys(finalInheritedProps).length > 0) {
-    result = insertInheritedStateSetInScript(
-      result,
-      newSelector,
-      newElementStart,
-      finalInheritedProps,
-    );
-  }
-
-  return { script: result, skippedSelectors };
+/** The right half replays its clip's timeline exactly: every tween is copied to it with the same timing, which plays
+ *  hidden outside its window, and the left half keeps its own. A copy runs no callbacks, so each runs once. */
+function splitSelectorTweens(
+  script: string,
+  originalSelector: string,
+  newSelector: string,
+  skippedSelectors: string[],
+): string {
+  const before = tweensOn(script, newSelector).length;
+  const result = copyAnimationsInScript(script, originalSelector, newSelector, 0, {
+    callbacks: false,
+  });
+  const tweens = tweensOn(script, originalSelector);
+  if (tweensOn(result, newSelector).length - before < tweens.length)
+    skippedSelectors.push(`${originalSelector} (a tween that could not be copied)`);
+  if (tweens.some(({ call }) => call.varsArg?.properties?.some(isCallback)))
+    skippedSelectors.push(`${originalSelector} (a copy leaves out its callbacks)`);
+  return result;
 }
 
 // ── Unroll dynamic animations ────────────────────────────────────────────────
@@ -2275,6 +2948,35 @@ function isForEachStatement(node: Node): boolean {
     node?.type === "ExpressionStatement" &&
     node.expression?.type === "CallExpression" &&
     node.expression.callee?.property?.name === "forEach"
+  );
+}
+
+/**
+ * The call `unrollDynamicAnimations` rewrites for `animationId`. A call shared by several listed
+ * tweens qualifies only in a loop outside any function; a helper's copies need whole-timeline unroll.
+ */
+export function unrollTarget(
+  parsed: ParsedGsapAcornForWrite,
+  animationId: string,
+): ParsedGsapAcornForWrite["located"][number] | undefined {
+  const exact = locateTween(parsed, animationId);
+  if (exact) return exact;
+  const shared = parsed.located.find(
+    (l) => l.sharedIds && (l.id === animationId || l.sharedIds.includes(animationId)),
+  );
+  if (!shared) return undefined;
+  const { ancestors } = shared.call;
+  const loop = findEnclosingLoopNode(ancestors);
+  if (!loop) return undefined;
+  const insideFunction = ancestors.slice(0, ancestors.indexOf(loop)).some(isFunctionNode);
+  return insideFunction ? undefined : shared;
+}
+
+function isFunctionNode(node: Node): boolean {
+  return (
+    node.type === "FunctionExpression" ||
+    node.type === "FunctionDeclaration" ||
+    node.type === "ArrowFunctionExpression"
   );
 }
 
@@ -2358,11 +3060,11 @@ function buildUnrollReplacement(
   const duration = typeof animation.duration === "number" ? animation.duration : 8;
   const ease = typeof animation.ease === "string" ? animation.ease : "none";
   const pos = animation.position ?? 0;
-  const posCode = typeof pos === "number" ? String(pos) : JSON.stringify(pos);
+  const posCode = typeof pos === "number" ? String(pos) : scriptJson(pos);
   const calls = elements.map((el) => {
     const sorted = [...el.keyframes].sort((a, b) => a.percentage - b.percentage);
     const kfCode = buildKeyframeObjectCode(sorted, el.easeEach);
-    return `${timelineVar}.to(${JSON.stringify(el.selector)}, { keyframes: ${kfCode}, duration: ${duration}, ease: ${JSON.stringify(ease)} }, ${posCode});`;
+    return `${timelineVar}.to(${scriptJson(el.selector)}, { keyframes: ${kfCode}, duration: ${duration}, ease: ${valueToCode(ease)} }, ${posCode});`;
   });
   return calls.join("\n  ");
 }
@@ -2382,10 +3084,10 @@ function buildUnrollCallForElement(
   const duration = typeof animation.duration === "number" ? animation.duration : 8;
   const ease = typeof animation.ease === "string" ? animation.ease : "none";
   const pos = animation.position ?? 0;
-  const posCode = typeof pos === "number" ? String(pos) : JSON.stringify(pos);
+  const posCode = typeof pos === "number" ? String(pos) : scriptJson(pos);
   const sorted = [...el.keyframes].sort((a, b) => a.percentage - b.percentage);
   const kfCode = buildKeyframeObjectCode(sorted, el.easeEach);
-  return `${timelineVar}.to(${JSON.stringify(el.selector)}, { keyframes: ${kfCode}, duration: ${duration}, ease: ${JSON.stringify(ease)} }, ${posCode});`;
+  return `${timelineVar}.to(${scriptJson(el.selector)}, { keyframes: ${kfCode}, duration: ${duration}, ease: ${valueToCode(ease)} }, ${posCode});`;
 }
 
 /** Sentinel: the unroll cannot safely reproduce the loop body — caller no-ops. */
@@ -2403,11 +3105,7 @@ function loopBodyRawStatements(loopNode: Node): Node[] {
 /** A node that re-binds `indexVar`: a re-declaration or a function param. */
 function rebindsIndex(node: Node, indexVar: string): boolean {
   if (node.type === "VariableDeclarator") return node.id?.name === indexVar;
-  if (
-    node.type === "FunctionExpression" ||
-    node.type === "FunctionDeclaration" ||
-    node.type === "ArrowFunctionExpression"
-  ) {
+  if (isFunctionNode(node)) {
     return (node.params ?? []).some((p: Node) => p?.name === indexVar);
   }
   return false;
@@ -2527,7 +3225,7 @@ export function unrollDynamicAnimations(
   if (elements.length === 0) return script;
   const parsed = parseGsapScriptAcornForWrite(script);
   if (!parsed) return script;
-  const target = parsed.located.find((l) => l.id === animationId);
+  const target = unrollTarget(parsed, animationId);
   if (!target) return script;
 
   const ms = new MagicString(script);

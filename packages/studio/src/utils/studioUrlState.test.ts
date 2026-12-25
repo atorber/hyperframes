@@ -2,17 +2,43 @@
 
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildStudioHash,
   normalizeStudioCompositionPath,
   normalizeStudioUrlPanelTab,
   parseStudioUrlStateFromHash,
+  resolveMasterCompositionPath,
 } from "./studioUrlState";
 import { useStudioUrlState } from "../hooks/useStudioUrlState";
+import { makeSelection } from "../hooks/domSelectionTestHarness";
 import { usePlayerStore } from "../player";
 
-globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+describe("resolveMasterCompositionPath", () => {
+  it("prefers index.html when present", () => {
+    expect(resolveMasterCompositionPath(["frames/a.html", "index.html", "b.html"])).toBe(
+      "index.html",
+    );
+  });
+
+  it("falls back to the first .html when there is no index.html", () => {
+    expect(resolveMasterCompositionPath(["notes.md", "card.html", "hero.html"])).toBe("card.html");
+  });
+
+  it("returns null when the project carries no composition", () => {
+    expect(resolveMasterCompositionPath(["notes.md", "styles.css"])).toBeNull();
+    expect(resolveMasterCompositionPath([])).toBeNull();
+  });
+});
+
+describe("normalizeStudioUrlPanelTab", () => {
+  it("accepts slideshow and variables as valid tabs", () => {
+    expect(normalizeStudioUrlPanelTab("slideshow")).toBe("slideshow");
+    expect(normalizeStudioUrlPanelTab("variables")).toBe("variables");
+  });
+});
 
 function resetPlayerStore() {
   usePlayerStore.setState({
@@ -26,10 +52,20 @@ function resetPlayerStore() {
   });
 }
 
+// happy-dom fires hashchange on replaceState, which browsers never do; only this file's own events pass.
+const dropHashChange = (event: Event) => {
+  if (!(event as Event & { fromTest?: boolean }).fromTest) event.stopImmediatePropagation();
+};
+
+beforeEach(() => {
+  window.addEventListener("hashchange", dropHashChange, { capture: true });
+});
+
 afterEach(() => {
   vi.useRealTimers();
   document.body.innerHTML = "";
   window.history.replaceState(null, "", "/");
+  window.removeEventListener("hashchange", dropHashChange, { capture: true });
   resetPlayerStore();
 });
 
@@ -42,7 +78,6 @@ function renderStudioUrlStateHarness(
   const baseProps: React.ComponentProps<typeof StudioUrlStateHarness> = {
     projectId: "demo",
     activeCompPath: null,
-    currentTime: 0,
     duration: 30,
     isPlaying: false,
     compositionLoading: false,
@@ -50,11 +85,13 @@ function renderStudioUrlStateHarness(
     previewIframeRef: { current: null },
     rightPanelTab: "renders",
     rightCollapsed: true,
-    timelineVisible: true,
     activeCompPathHydrated: true,
     domEditSelection: null,
+    domEditGroupSelections: [],
+    applyMarqueeSelection: () => {},
     buildDomSelectionFromTarget: () => Promise.resolve(null),
     applyDomSelection: () => {},
+    setRightPanelTab: () => {},
     initialState: {
       activeCompPath: null,
       currentTime: 4.2,
@@ -92,6 +129,12 @@ function StudioUrlStateHarness(props: Parameters<typeof useStudioUrlState>[0]) {
   return null;
 }
 
+function previewIframeFor(contentDocument: Document): HTMLIFrameElement {
+  const iframe = document.createElement("iframe");
+  Object.defineProperty(iframe, "contentDocument", { value: contentDocument });
+  return iframe;
+}
+
 describe("studio url state", () => {
   it("parses persisted studio state from project hash", () => {
     const state = parseStudioUrlStateFromHash(
@@ -108,7 +151,130 @@ describe("studio url state", () => {
       id: "hero",
       selector: undefined,
       selectorIndex: undefined,
+      group: undefined,
     });
+  });
+
+  /**
+   * A link to a bug hit while several elements were selected has to carry the
+   * whole selection. Without the group the URL reopens one element, the report
+   * cannot be reproduced from it, and it reads as "works for me".
+   */
+  it("round-trips a multi-selection through the hash", () => {
+    const hash = buildStudioHash("demo", {
+      activeCompPath: null,
+      currentTime: null,
+      rightPanelTab: null,
+      rightCollapsed: null,
+      timelineVisible: null,
+      selection: {
+        sourceFile: "index.html",
+        id: "chip",
+        group: [
+          { sourceFile: "index.html", id: "card" },
+          { sourceFile: "index.html", selector: ".dot", selectorIndex: 1 },
+        ],
+      },
+    });
+
+    expect(parseStudioUrlStateFromHash(hash).selection?.group).toEqual([
+      { sourceFile: "index.html", id: "card" },
+      { sourceFile: "index.html", selector: ".dot", selectorIndex: 1 },
+    ]);
+  });
+
+  it("reads a single selection as having no group", () => {
+    const hash = parseStudioUrlStateFromHash("#project/demo?v=1&selFile=index.html&selId=hero");
+    expect(hash.selection?.group).toBeUndefined();
+  });
+
+  it("restores selector-based multi-selection members from the hash", async () => {
+    const previewDoc = document.implementation.createHTMLDocument("preview");
+    const primaryElement = previewDoc.createElement("div");
+    primaryElement.id = "hero";
+    const memberElement = previewDoc.createElement("div");
+    memberElement.className = "dot";
+    previewDoc.body.append(primaryElement, memberElement);
+    const primary = makeSelection("Hero", primaryElement);
+    const member = { ...makeSelection("Dot", memberElement), selector: ".dot", selectorIndex: 0 };
+    const applyMarqueeSelection = vi.fn();
+
+    const harness = renderStudioUrlStateHarness({
+      previewIframeRef: {
+        current: previewIframeFor(previewDoc),
+      },
+      applyMarqueeSelection,
+      buildDomSelectionFromTarget: (target) =>
+        Promise.resolve(target === primaryElement ? primary : member),
+      initialState: {
+        activeCompPath: null,
+        currentTime: null,
+        rightPanelTab: null,
+        rightCollapsed: null,
+        timelineVisible: null,
+        selection: {
+          sourceFile: "index.html",
+          id: "hero",
+          group: [{ sourceFile: "index.html", selector: ".dot", selectorIndex: 0 }],
+        },
+      },
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(applyMarqueeSelection).toHaveBeenCalledWith([primary, member], "replace");
+    harness.unmount();
+  });
+
+  it("does not let an older async URL selection overwrite a newer hash", async () => {
+    const previewDoc = document.implementation.createHTMLDocument("preview");
+    const firstElement = previewDoc.createElement("div");
+    firstElement.id = "first";
+    const secondElement = previewDoc.createElement("div");
+    secondElement.id = "second";
+    previewDoc.body.append(firstElement, secondElement);
+    const first = makeSelection("First", firstElement);
+    const second = makeSelection("Second", secondElement);
+    let resolveFirst: (selection: typeof first) => void = () => {};
+    const firstResolution = new Promise<typeof first>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const applyDomSelection = vi.fn();
+    const harness = renderStudioUrlStateHarness({
+      previewIframeRef: { current: previewIframeFor(previewDoc) },
+      applyDomSelection,
+      buildDomSelectionFromTarget: (target) =>
+        target === firstElement ? firstResolution : Promise.resolve(second),
+      initialState: {
+        activeCompPath: null,
+        currentTime: null,
+        rightPanelTab: null,
+        rightCollapsed: null,
+        timelineVisible: null,
+        selection: null,
+      },
+    });
+
+    act(() => {
+      window.history.replaceState(null, "", "#project/demo?v=1&selId=first");
+      window.dispatchEvent(Object.assign(new HashChangeEvent("hashchange"), { fromTest: true }));
+      window.history.replaceState(null, "", "#project/demo?v=1&selId=second");
+      window.dispatchEvent(Object.assign(new HashChangeEvent("hashchange"), { fromTest: true }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(applyDomSelection).toHaveBeenCalled();
+    expect(applyDomSelection.mock.calls.every(([selection]) => selection === second)).toBe(true);
+    const appliedBeforeOlderResolution = applyDomSelection.mock.calls.length;
+
+    await act(async () => {
+      resolveFirst(first);
+      await firstResolution;
+    });
+    expect(applyDomSelection).toHaveBeenCalledTimes(appliedBeforeOlderResolution);
+    harness.unmount();
   });
 
   it("builds a project hash with persisted studio state", () => {
@@ -156,9 +322,10 @@ describe("studio url state", () => {
     ).toBe("compositions/title.html");
   });
 
-  it("normalizes url tabs against feature flags", () => {
+  it("passes through every valid tab and rejects unknown ones", () => {
     expect(normalizeStudioUrlPanelTab("renders")).toBe("renders");
-    expect(normalizeStudioUrlPanelTab("layers", { inspectorPanelsEnabled: false })).toBe("renders");
+    expect(normalizeStudioUrlPanelTab("layers")).toBe("layers");
+    expect(normalizeStudioUrlPanelTab("nope" as never)).toBeNull();
   });
 
   it("hydrates seek first, preserves the initial url state, then restores selection", async () => {
@@ -172,38 +339,11 @@ describe("studio url state", () => {
     const previewDoc = document.implementation.createHTMLDocument("preview");
     previewDoc.body.append(selectedElement);
     const applyDomSelection = vi.fn();
-    const restoredSelection = {
-      element: selectedElement,
-      id: "hero",
-      selector: "#hero",
-      selectorIndex: 0,
-      sourceFile: "index.html",
-      tagName: "div",
-      label: "Hero",
-      textContent: "",
-      textFields: [],
-      capabilities: {
-        canEditText: false,
-        canEditLayout: true,
-        canApplyManualOffset: true,
-        canApplyManualSize: true,
-        canApplyManualRotation: true,
-        canAdjustOpacity: true,
-        canAdjustFill: true,
-        canAdjustBorderRadius: true,
-        canAdjustStroke: true,
-        canAdjustShadow: true,
-        canAdjustZIndex: true,
-      },
-      computedStyle: {
-        display: "block",
-        position: "absolute",
-      },
-    };
+    const restoredSelection = makeSelection("Hero", selectedElement);
 
     const harness = renderStudioUrlStateHarness({
       previewIframeRef: {
-        current: { contentDocument: previewDoc } as HTMLIFrameElement,
+        current: previewIframeFor(previewDoc),
       },
       rightPanelTab: "design",
       rightCollapsed: false,
@@ -230,16 +370,12 @@ describe("studio url state", () => {
     expect(window.location.hash).toContain("t=4.2");
     expect(applyDomSelection).not.toHaveBeenCalled();
 
-    // Drive the hook's internal currentTime read. Per #1311 the hook stopped
-    // taking currentTime as a prop and now subscribes to the player store
-    // directly (usePlayerStore((s) => s.currentTime)). The harness prop is a
-    // no-op; the selection-hydration useEffect's time-stability guard
-    // (`Math.abs(currentTime - stableTimeRef.current) > 0.05`) only passes
-    // once the store's currentTime catches up to the seek target.
+    // The hook reads currentTime from the player store; selection hydration
+    // waits until it is within 0.05s of the seek target.
     act(() => {
       usePlayerStore.setState({ currentTime: 4.2 });
     });
-    harness.rerender({ currentTime: 4.2 });
+    harness.rerender();
     await act(async () => {
       vi.advanceTimersByTime(250);
       // Flush microtasks so the async buildDomSelectionFromTarget Promise resolves
@@ -247,12 +383,36 @@ describe("studio url state", () => {
     });
     expect(applyDomSelection).toHaveBeenCalledWith(restoredSelection, { revealPanel: false });
 
-    harness.rerender({ currentTime: 4.2, domEditSelection: restoredSelection });
+    harness.rerender({ domEditSelection: restoredSelection });
     act(() => {
       vi.advanceTimersByTime(250);
     });
     expect(window.location.hash).toContain("t=4.2");
     expect(window.location.hash).toContain("selId=hero");
+
+    const selectorMember = {
+      ...restoredSelection,
+      element: document.createElement("div"),
+      id: "",
+      selector: ".dot",
+      selectorIndex: 1,
+      label: "Dot",
+    };
+    harness.rerender({
+      domEditSelection: restoredSelection,
+      domEditGroupSelections: [restoredSelection, selectorMember],
+    });
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(parseStudioUrlStateFromHash(window.location.hash).selection?.group).toEqual([
+      {
+        sourceFile: "index.html",
+        id: undefined,
+        selector: ".dot",
+        selectorIndex: 1,
+      },
+    ]);
 
     harness.unmount();
   });

@@ -10,7 +10,16 @@
  * absolute start) when a caller needs them.
  */
 
+import { sourceLengthOf } from "./sourceLength";
 import type { RuntimeTimelineLike } from "./types";
+import {
+  parseStrictFiniteTimingNumber,
+  resolveNaturalMediaTimelineDuration,
+  resolveTimedImageDurationSeconds,
+} from "./playbackRate";
+import { isMediaElement } from "./domRealm";
+import { readTimelineDurationSeconds } from "./timelineDuration";
+import { findRootCompositionElement } from "./compositionDimension";
 
 export interface ClipNode {
   readonly id: string;
@@ -46,14 +55,17 @@ export function stableClipId(el: Element): string | null {
   return (el as HTMLElement).id || el.getAttribute("data-hf-id") || null;
 }
 
+export const clipOwnIds = (el: Element) => ({
+  domId: (el as HTMLElement).id || null,
+  hfId: el.getAttribute("data-hf-id") || null,
+});
+
 interface StartResolverLike {
   resolveStartForElement: (element: Element, fallback?: number) => number;
 }
 
 function parseNum(value: string | null): number | null {
-  if (value == null) return null;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : null;
+  return parseStrictFiniteTimingNumber(value);
 }
 
 function durationFromTimeline(
@@ -62,17 +74,17 @@ function durationFromTimeline(
 ): number | null {
   const compId = el.getAttribute("data-composition-id");
   if (!compId) return null;
-  const d = Number(registry[compId]?.duration?.());
-  return Number.isFinite(d) && d > 0 ? d : null;
+  const d = readTimelineDurationSeconds(registry[compId]);
+  return d != null && d > 0 ? d : null;
 }
 
 function durationFromMedia(el: Element): number | null {
-  if (!(el instanceof HTMLMediaElement) || !Number.isFinite(el.duration)) return null;
-  const mediaStart =
-    parseNum(el.getAttribute("data-playback-start")) ??
-    parseNum(el.getAttribute("data-media-start")) ??
-    0;
-  return el.duration > mediaStart ? el.duration - mediaStart : null;
+  if (isMediaElement(el)) {
+    return Number.isFinite(sourceLengthOf(el))
+      ? resolveNaturalMediaTimelineDuration(el, sourceLengthOf(el))
+      : null;
+  }
+  return resolveTimedImageDurationSeconds(el);
 }
 
 // Used only to filter out zero-duration (decorative) elements at build time.
@@ -114,7 +126,7 @@ export function createClipTree(params: {
   const { startResolver, timelineRegistry, rootDuration } = params;
   const elementToNode = new Map<Element, MutableClipNode>();
 
-  const root = document.querySelector("[data-composition-id]");
+  const root = findRootCompositionElement();
   let ordinal = 0;
 
   for (const el of document.querySelectorAll("[data-start]")) {

@@ -1,9 +1,13 @@
 import { useEffect, useMemo, useRef } from "react";
 import { usePlayerStore } from "../player/store/playerStore";
-import { isMusicTrack } from "../utils/timelineInspector";
-import { analyzeMusicFromUrl } from "@hyperframes/core/beats";
+import { fitsBeatAnalysis, resolveBeatSourceTrack } from "../utils/timelineInspector";
+import { analyzeMusicFromSignal, type MusicBeatAnalysis } from "@hyperframes/core/beats";
+import { analysisRateOf, readPcmChannels } from "../utils/projectPcm";
+import { whenTimelineIdle } from "../player/components/timelineMotion";
 import { useFileManagerContextOptional } from "../contexts/FileManagerContext";
 import { mergeUserBeats } from "../utils/beatEditing";
+import { getTimelineElementIndexes } from "../player/lib/timelineElementIndexes";
+import { remapBeatAnalysisToComposition } from "../utils/beatEditActions";
 import {
   audioRelPathForSrc,
   beatFilePathForSrc,
@@ -13,12 +17,12 @@ import {
 
 // Module-level cache so the same URL isn't re-decoded/analyzed on re-mount.
 // Capped so decoded PCM buffers don't accumulate unbounded across a session.
-const analysisCache = new Map<string, ReturnType<typeof analyzeMusicFromUrl>>();
+const analysisCache = new Map<string, Promise<MusicBeatAnalysis>>();
 const MAX_ANALYSIS_CACHE = 4;
 
 const PERSIST_DEBOUNCE_MS = 350;
 
-function cacheAnalysis(url: string, promise: ReturnType<typeof analyzeMusicFromUrl>): void {
+function cacheAnalysis(url: string, promise: Promise<MusicBeatAnalysis>): void {
   analysisCache.set(url, promise);
   while (analysisCache.size > MAX_ANALYSIS_CACHE) {
     const oldest = analysisCache.keys().next().value;
@@ -29,27 +33,83 @@ function cacheAnalysis(url: string, promise: ReturnType<typeof analyzeMusicFromU
 
 type ProjectIo = { readOptionalProjectFile: (p: string) => Promise<string> };
 
-/**
- * Resolve the effective beat list for a track: a saved file with real beats
- * wins; otherwise the detected beats are used (and `hasFile` is false so the
- * caller seeds a new file). An empty saved file is ignored so detection retries.
- */
-async function resolveBeats(
-  beatPath: string | null,
-  detected: { times: number[]; strengths: number[] },
-  io: ProjectIo,
-): Promise<{ times: number[]; strengths: number[]; hasFile: boolean }> {
-  if (!beatPath) return { ...detected, hasFile: false };
+type Beats = { times: number[]; strengths: number[] };
+
+/** The track's saved beats file, or null when it is missing, unreadable or holds no beat (detection then retries). */
+async function readSavedBeats(io: ProjectIo, beatPath: string): Promise<Beats | null> {
   try {
     const content = await io.readOptionalProjectFile(beatPath);
     const parsed = content ? parseBeats(content) : null;
-    if (parsed && parsed.times.length > 0) {
-      return { times: parsed.times, strengths: parsed.strengths, hasFile: true };
-    }
+    return parsed && parsed.times.length > 0
+      ? { times: parsed.times, strengths: parsed.strengths }
+      : null;
   } catch {
-    /* fall back to detected beats */
+    return null;
   }
-  return { ...detected, hasFile: false };
+}
+
+type MusicAnalysis = MusicBeatAnalysis;
+
+type Loaded = { analysis: MusicAnalysis } & Beats;
+
+async function analyzeTrack(url: string): Promise<MusicBeatAnalysis> {
+  await whenTimelineIdle();
+  const pid = usePlayerStore.getState().timelineProjectId;
+  const rate = await analysisRateOf([url], pid);
+  const channels = await readPcmChannels(url, pid, rate, (r) => new OfflineAudioContext(1, 1, r));
+  return analyzeMusicFromSignal({ sampleRate: rate, channels }, { pause: whenTimelineIdle });
+}
+
+/** A track's analysis (memoized per URL), or null when decode or analysis fails. */
+async function decodeTrack(musicSrc: string): Promise<MusicAnalysis | null> {
+  let promise = analysisCache.get(musicSrc);
+  if (!promise) {
+    promise = analyzeTrack(musicSrc);
+    cacheAnalysis(musicSrc, promise);
+  }
+  return promise.catch(() => null);
+}
+
+/** What a track shows. A fallback track (audio dropped in with no role) is analysed so the Beat tool works at once; a
+ * marked music track only once the person saved beats for it, so unrelated assets add no beat lines. A file that does
+ * not fit the decode keeps its saved beats, with no strengths measured from the audio. */
+async function loadTrack(
+  musicSrc: string,
+  beatPath: string,
+  io: ProjectIo,
+  isFallbackTrack: boolean,
+  decodable: boolean,
+): Promise<Loaded | null> {
+  const saved = await readSavedBeats(io, beatPath);
+  if (!isFallbackTrack && !saved) return null;
+  if (!decodable) return saved && { analysis: savedOnly(saved), ...saved };
+  const analysis = await decodeTrack(musicSrc);
+  if (!analysis) return null;
+  return {
+    analysis,
+    ...(saved ?? { times: analysis.beatTimes, strengths: analysis.beatStrengths }),
+  };
+}
+
+const savedOnly = ({ times, strengths }: Beats): MusicAnalysis => ({
+  beatTimes: times,
+  beatStrengths: strengths,
+  bpm: null,
+  bpmConfidence: "uncertain",
+  channelData: null,
+  sampleRate: 0,
+  peak: 0,
+});
+
+/** The current beat analysis, remapped onto the composition's edited beat grid. */
+export function useAdjustedBeatAnalysis() {
+  const beatAnalysis = usePlayerStore((s) => s.beatAnalysis);
+  const musicElement = usePlayerStore((s) => getTimelineElementIndexes(s.elements).musicElement);
+  const beatEdits = usePlayerStore((s) => s.beatEdits);
+  return useMemo(
+    () => remapBeatAnalysisToComposition(beatAnalysis, musicElement, beatEdits),
+    [beatAnalysis, musicElement, beatEdits],
+  );
 }
 
 export function useMusicBeatAnalysis(): void {
@@ -71,13 +131,19 @@ export function useMusicBeatAnalysis(): void {
       ? { readOptionalProjectFile, writeProjectFile }
       : null;
 
-  const musicSrc = useMemo(() => {
-    const el = elements.find((e) => isMusicTrack(e));
-    return el?.src ?? null;
+  const { musicSrc, isFallbackTrack, decodable } = useMemo(() => {
+    const resolved = resolveBeatSourceTrack(elements);
+    return {
+      musicSrc: resolved?.element.src ?? null,
+      isFallbackTrack: resolved?.isFallback ?? false,
+      decodable: resolved ? fitsBeatAnalysis(resolved.element) : false,
+    };
   }, [elements]);
+  // Read at load, never a reason to load again: a file length arriving for the same track must keep its edits.
+  const decodableRef = useRef(decodable);
+  decodableRef.current = decodable;
 
-  // ── Load: decode for strength data, then use the saved beat file if present,
-  //    otherwise seed it from detection. Resets edits + history on track change. ──
+  // ── Load: the track's beats (loadTrack). Resets edits + history on track change. ──
   useEffect(() => {
     if (!musicSrc) {
       setBeatAnalysis(null);
@@ -95,50 +161,28 @@ export function useMusicBeatAnalysis(): void {
     const beatPath = beatFilePathForSrc(musicSrc);
     const io = ioRef.current;
 
-    // Only run expensive audio decode + beat analysis when the user has an
-    // explicit beats file saved. Without one, skip entirely — no surprise
-    // green lines on the timeline after dragging unrelated assets.
     (async () => {
       if (!beatPath || !io) return;
-      let hasSavedBeats = false;
-      try {
-        const content = await io.readOptionalProjectFile(beatPath);
-        const parsed = content ? parseBeats(content) : null;
-        hasSavedBeats = !!(parsed && parsed.times.length > 0);
-      } catch {
-        /* no file */
-      }
+      const result = await loadTrack(musicSrc, beatPath, io, isFallbackTrack, decodableRef.current);
       if (cancelled) return;
-      if (!hasSavedBeats) {
+      if (!result) {
         setBeatAnalysis(null);
+        analysisCache.delete(musicSrc);
         return;
       }
-
-      let promise = analysisCache.get(musicSrc);
-      if (!promise) {
-        promise = analyzeMusicFromUrl(musicSrc);
-        cacheAnalysis(musicSrc, promise);
-      }
-      try {
-        const analysis = await promise;
-        const detected = { times: analysis.beatTimes, strengths: analysis.beatStrengths };
-        const { times, strengths } = await resolveBeats(beatPath, detected, io);
-        if (cancelled) return;
-        setBeatEdits(null);
-        resetBeatHistory();
-        setBeatAnalysis({ ...analysis, beatTimes: times, beatStrengths: strengths });
-      } catch {
-        if (!cancelled) {
-          setBeatAnalysis(null);
-          analysisCache.delete(musicSrc);
-        }
-      }
+      setBeatEdits(null);
+      resetBeatHistory();
+      setBeatAnalysis({
+        ...result.analysis,
+        beatTimes: result.times,
+        beatStrengths: result.strengths,
+      });
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [musicSrc, setBeatAnalysis, setBeatEdits, resetBeatHistory]);
+  }, [musicSrc, isFallbackTrack, setBeatAnalysis, setBeatEdits, resetBeatHistory]);
 
   // ── Persist: register a debounced writer fired by every beat edit/undo/redo.
   //    Flushes any pending write on cleanup so the last edit is never lost. ──

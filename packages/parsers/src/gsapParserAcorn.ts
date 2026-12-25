@@ -18,13 +18,26 @@ import type {
   GsapPercentageKeyframe,
   ParsedGsap,
 } from "./gsapSerialize.js";
-import { classifyTweenPropertyGroup } from "./gsapConstants.js";
-import { buildArcPath } from "./gsapSerialize.js";
+import {
+  BUILTIN_VAR_KEYS,
+  classifyTweenPropertyGroup,
+  DROPPED_VAR_KEYS,
+  EXTRAS_KEYS,
+  GSAP_DEFAULT_DURATION,
+} from "./gsapConstants.js";
+import {
+  buildArcPath,
+  distributeArrayKeyframes,
+  isPlainWaypointNode,
+  UNREADABLE_MOTION_PATH,
+} from "./gsapSerialize.js";
 import { inlineComputedTimelines, readProvenance } from "./gsapInline.js";
+import { getObjectArrayKeyframeTiming } from "./gsapObjectArrayTiming.js";
 
 // Browser-safe re-exports so studio code can build arc config without importing
 // the recast parser (this acorn module is the browser-safe gsap subpath).
 export { buildArcPath, editabilityForProvenance } from "./gsapSerialize.js";
+export { scriptShape } from "./scriptShape.js";
 export type {
   ArcPathConfig,
   ArcPathSegment,
@@ -39,16 +52,49 @@ const QUERY_METHODS = new Set(["querySelector", "querySelectorAll"]);
 const ITERATION_METHODS = new Set(["forEach", "map"]);
 const SCOPE_NODE_TYPES = new Set([
   "Program",
+  "BlockStatement",
   "FunctionDeclaration",
   "FunctionExpression",
   "ArrowFunctionExpression",
 ]);
 
+function parseProgram(script: string): any {
+  try {
+    return acorn.parse(script, {
+      ecmaVersion: "latest",
+      sourceType: "script",
+      locations: true,
+    });
+  } catch {
+    return acorn.parse(script, {
+      ecmaVersion: "latest",
+      sourceType: "module",
+      locations: true,
+    });
+  }
+}
+
 // ── Types ────────────────────────────────────────────────────────────────────
 
 type ScopeBindings = ReadonlyMap<string, number | string | boolean>;
 /** Per-scope element bindings: scopeNode → (variable name → selector). */
-type TargetBindings = Map<any, Map<string, string>>;
+type TargetBindings = {
+  byScope: Map<unknown, Map<string, string>>;
+  identifiers: IdentifierBindingIndex;
+};
+
+type IdentifierDeclaration = {
+  node: any;
+  scopeNode: any;
+  expandedScopeNode?: any;
+  name: string;
+  kind: "const" | "let" | "var" | "param";
+};
+
+type IdentifierBindingIndex = {
+  declarationsByName: Map<string, IdentifierDeclaration[]>;
+  reassignedDeclarations: Set<any>;
+};
 
 /**
  * Side-table of top-level const/let ARRAY and OBJECT literals (of literals),
@@ -226,10 +272,16 @@ function selectorFromQueryCall(node: any, scope: ScopeBindings): string | null {
  * Return the nearest ancestor node whose type is in SCOPE_NODE_TYPES.
  * `ancestors` is the acorn-walk ancestor array (root→current, current is last).
  */
-function enclosingScopeNodeFromAncestors(ancestors: any[]): any {
+function enclosingScopeNodeFromAncestors(ancestors: any[], includeBlocks = true): any {
   for (let i = ancestors.length - 2; i >= 0; i--) {
     const node = ancestors[i];
-    if (node && SCOPE_NODE_TYPES.has(node.type)) return node;
+    if (
+      node &&
+      SCOPE_NODE_TYPES.has(node.type) &&
+      (includeBlocks || node.type !== "BlockStatement")
+    ) {
+      return node;
+    }
   }
   return null;
 }
@@ -244,6 +296,82 @@ function scopeChainFromAncestors(ancestors: any[]): any[] {
   return chain;
 }
 
+function nearestExpandedScopeFromAncestors(ancestors: any[]): any | undefined {
+  for (let index = ancestors.length - 2; index >= 0; index--) {
+    const candidate = ancestors[index];
+    if (candidate?.type === "BlockStatement" && readProvenance(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function findVisibleIdentifierDeclaration(
+  name: string,
+  ancestors: any[],
+  index: IdentifierBindingIndex,
+  usageStart = Number.POSITIVE_INFINITY,
+): IdentifierDeclaration | undefined {
+  const declarations = index.declarationsByName.get(name) ?? [];
+  const expandedScopeNode = nearestExpandedScopeFromAncestors(ancestors);
+  for (const scopeNode of scopeChainFromAncestors(ancestors)) {
+    const candidates = declarations
+      .filter(
+        (declaration) =>
+          declaration.scopeNode === scopeNode &&
+          (!declaration.expandedScopeNode || declaration.expandedScopeNode === expandedScopeNode) &&
+          (declaration.kind === "var" ||
+            declaration.kind === "param" ||
+            declaration.node.start < usageStart),
+      )
+      .sort((left, right) => right.node.start - left.node.start);
+    if (candidates[0]) return candidates[0];
+  }
+  return undefined;
+}
+
+function collectIdentifierBindingIndex(ast: any): IdentifierBindingIndex {
+  const declarationsByName = new Map<string, IdentifierDeclaration[]>();
+  const reassignedDeclarations = new Set<any>();
+
+  acornWalk.ancestor(ast, {
+    VariableDeclarator(node: any, _: unknown, ancestors: any[]) {
+      const name = node.id?.name;
+      if (!name) return;
+      const declaration = ancestors.at(-2);
+      const kind = declaration?.kind as "const" | "let" | "var" | undefined;
+      if (!kind) return;
+      const includeBlocks = declaration?.type !== "VariableDeclaration" || kind !== "var";
+      const scopeNode = enclosingScopeNodeFromAncestors(ancestors, includeBlocks);
+      const expandedScopeNode = nearestExpandedScopeFromAncestors(ancestors);
+      const entries = declarationsByName.get(name) ?? [];
+      entries.push({ node, scopeNode, expandedScopeNode, name, kind });
+      declarationsByName.set(name, entries);
+    },
+    FunctionDeclaration: indexFunctionParameters,
+    FunctionExpression: indexFunctionParameters,
+    ArrowFunctionExpression: indexFunctionParameters,
+  } as any);
+
+  const index = { declarationsByName, reassignedDeclarations };
+  acornWalk.ancestor(ast, {
+    AssignmentExpression(node: any, _: unknown, ancestors: any[]) {
+      const name = node.left?.type === "Identifier" ? node.left.name : undefined;
+      if (!name) return;
+      const declaration = findVisibleIdentifierDeclaration(name, ancestors, index, node.start);
+      if (declaration) reassignedDeclarations.add(declaration.node);
+    },
+  } as any);
+  return index;
+
+  function indexFunctionParameters(node: any): void {
+    for (const parameter of node.params ?? []) {
+      if (parameter?.type !== "Identifier") continue;
+      const entries = declarationsByName.get(parameter.name) ?? [];
+      entries.push({ node: parameter, scopeNode: node, name: parameter.name, kind: "param" });
+      declarationsByName.set(parameter.name, entries);
+    }
+  }
+}
+
 // ── Target bindings ───────────────────────────────────────────────────────────
 
 function addBinding(
@@ -252,10 +380,10 @@ function addBinding(
   name: string,
   selector: string,
 ): void {
-  let scoped = bindings.get(scopeNode);
+  let scoped = bindings.byScope.get(scopeNode);
   if (!scoped) {
     scoped = new Map();
-    bindings.set(scopeNode, scoped);
+    bindings.byScope.set(scopeNode, scoped);
   }
   if (!scoped.has(name)) scoped.set(name, selector);
 }
@@ -266,12 +394,12 @@ function lookupBindingFromAncestors(
   bindings: TargetBindings,
 ): string | null {
   for (const scopeNode of scopeChainFromAncestors(ancestors)) {
-    const selector = bindings.get(scopeNode)?.get(name);
+    const selector = bindings.byScope.get(scopeNode)?.get(name);
     if (selector !== undefined) return selector;
   }
   // Program-scope bindings are stored under null (enclosingScopeNodeFromAncestors
   // returns null when no function wrapper exists — the common case in HF scripts).
-  return bindings.get(null)?.get(name) ?? null;
+  return bindings.byScope.get(null)?.get(name) ?? null;
 }
 
 function isFunctionNode(node: any): boolean {
@@ -296,6 +424,12 @@ function resolveCollectionSelector(
 
 function collectScopeBindings(ast: any): ScopeBindings {
   const bindings = new Map<string, number | string | boolean>();
+  // This compact resolver is intentionally conservative: it does not carry a
+  // full lexical environment. If the same identifier has different constant
+  // values in separate function/IIFE scopes, treating either value as global
+  // corrupts every tween in the other scope. Mark that name ambiguous so its
+  // expressions stay __raw and timing-sensitive lint rules skip them.
+  const ambiguousBindings = new Set<string>();
   // Const ARRAY/OBJECT literals are kept as AST nodes for member/index folding
   // (resolveMemberNode), exposed to resolveNode via the CONST_NODES side-table.
   const constNodes: ConstNodes = new Map();
@@ -310,7 +444,14 @@ function collectScopeBindings(ast: any): ScopeBindings {
         return;
       }
       const val = resolveNode(init, bindings);
-      if (val !== undefined) bindings.set(name, val);
+      if (val === undefined || ambiguousBindings.has(name)) return;
+      const existing = bindings.get(name);
+      if (existing !== undefined && existing !== val) {
+        bindings.delete(name);
+        ambiguousBindings.add(name);
+      } else if (existing === undefined) {
+        bindings.set(name, val);
+      }
     },
   });
   return bindings;
@@ -321,22 +462,47 @@ function collectScopeBindings(ast: any): ScopeBindings {
  * Pass 1: direct DOM-lookup assignments.
  * Pass 2: forEach/map callback params whose collection's selector is known.
  */
-function collectTargetBindings(ast: any, scope: ScopeBindings): TargetBindings {
-  const bindings: TargetBindings = new Map();
+function collectTargetBindings(
+  ast: any,
+  scope: ScopeBindings,
+  identifierBindings: IdentifierBindingIndex,
+): TargetBindings {
+  const bindings: TargetBindings = { byScope: new Map(), identifiers: identifierBindings };
 
   acornWalk.ancestor(ast, {
     VariableDeclarator(node: any, _: unknown, ancestors: any[]) {
       const name = node.id?.name;
       const selector = selectorFromQueryCall(node.init, scope);
       if (name && selector !== null) {
-        addBinding(bindings, enclosingScopeNodeFromAncestors(ancestors), name, selector);
+        const declaration = ancestors.at(-2);
+        const includeBlocks =
+          declaration?.type !== "VariableDeclaration" || declaration.kind !== "var";
+        addBinding(
+          bindings,
+          enclosingScopeNodeFromAncestors(ancestors, includeBlocks),
+          name,
+          selector,
+        );
       }
     },
     AssignmentExpression(node: any, _: unknown, ancestors: any[]) {
       const left = node.left;
       const selector = selectorFromQueryCall(node.right, scope);
       if (left?.type === "Identifier" && selector !== null) {
-        addBinding(bindings, enclosingScopeNodeFromAncestors(ancestors), left.name, selector);
+        const declaration = findVisibleIdentifierDeclaration(
+          left.name,
+          ancestors,
+          identifierBindings,
+          node.start,
+        );
+        addBinding(
+          bindings,
+          declaration?.scopeNode ??
+            nearestExpandedScopeFromAncestors(ancestors) ??
+            enclosingScopeNodeFromAncestors(ancestors),
+          left.name,
+          selector,
+        );
       }
     },
   } as any);
@@ -415,7 +581,21 @@ function resolveTargetSelector(
     return typeof node.value === "string" ? node.value : null;
   }
   if (node.type === "Identifier") {
-    return lookupBindingFromAncestors(node.name, ancestors, bindings);
+    const bound = lookupBindingFromAncestors(node.name, ancestors, bindings);
+    if (bound) return bound;
+    const declaration = findVisibleIdentifierDeclaration(
+      node.name,
+      ancestors,
+      bindings.identifiers,
+      node.start,
+    );
+    if (
+      declaration?.kind !== "const" ||
+      bindings.identifiers.reassignedDeclarations.has(declaration.node)
+    )
+      return null;
+    const literal = resolveNode(declaration.node.init, scope);
+    return typeof literal === "string" ? literal : null;
   }
   if (node.type === "CallExpression") {
     return selectorFromQueryCall(node, scope);
@@ -430,6 +610,22 @@ function resolveTargetSelector(
     return lookupBindingFromAncestors(node.object.name, ancestors, bindings);
   }
   return null;
+}
+
+function hasUnresolvedArrayPart(
+  node: any,
+  ancestors: any[],
+  scope: ScopeBindings,
+  bindings: TargetBindings,
+): boolean {
+  return (
+    node?.type === "ArrayExpression" &&
+    node.elements.some(
+      (el: any) =>
+        !resolveTargetSelector(el, ancestors, scope, bindings) ||
+        hasUnresolvedArrayPart(el, ancestors, scope, bindings),
+    )
+  );
 }
 
 /**
@@ -454,8 +650,9 @@ function describeProxyTarget(targetNode: any, varsNode: any, scope: ScopeBinding
   const onUpdate = findPropertyNode(varsNode, "onUpdate");
   const driven = onUpdate ? drivenDomChannel(onUpdate) : undefined;
   if (driven) return `proxy → ${driven}`;
-  // Empty / proxy object with no resolvable DOM write ⇒ a timing spacer.
-  return "dwell/hold";
+  return objNode.properties.length === 0 && !onUpdate
+    ? "dwell/hold"
+    : "proxy (unresolved DOM association)";
 }
 
 /** True for `el.style.foo = …` (nested-member style write). */
@@ -504,7 +701,9 @@ function propKeyName(prop: any): string | undefined {
 
 function findPropertyNode(varsArgNode: any, key: string): any | undefined {
   if (varsArgNode?.type !== "ObjectExpression") return undefined;
-  for (const prop of varsArgNode.properties ?? []) {
+  const properties = varsArgNode.properties ?? [];
+  for (let index = properties.length - 1; index >= 0; index--) {
+    const prop = properties[index];
     if (!isObjectProperty(prop)) continue;
     if (propKeyName(prop) === key) return prop.value;
   }
@@ -557,16 +756,44 @@ function isGsapTimelineCall(node: any): boolean {
   );
 }
 
+/** Unwrap a fluent chain (`gsap.timeline(...).addLabel(...).to(...)`) to its root `gsap.timeline(...)` call. */
+function unwrapGsapTimelineCall(node: any): any | null {
+  let cur = node;
+  while (cur?.type === "CallExpression") {
+    if (isGsapTimelineCall(cur)) return cur;
+    if (cur.callee?.type !== "MemberExpression") return null;
+    cur = cur.callee.object;
+  }
+  return null;
+}
+
 interface TimelineDefaults {
   ease?: string;
   duration?: number;
+  durationUnresolved?: boolean;
+}
+
+function varsMayHideKeys(varsNode: any): boolean {
+  if (!varsNode) return false;
+  if (varsNode.type !== "ObjectExpression") return true;
+  return (varsNode.properties ?? []).some((p: any) => p.type === "SpreadElement");
+}
+
+/** True when the vars argument may carry a duration that static evaluation could not read. */
+function hasUnknownDuration(varsNode: any, scope: ScopeBindings): boolean {
+  if (!varsNode) return false;
+  if (varsMayHideKeys(varsNode)) return true;
+  const duration = findPropertyNode(varsNode, "duration");
+  return duration !== undefined && typeof resolveNode(duration, scope) !== "number";
 }
 
 // How the timeline is referred to in source. `identifier` is the canonical
 // `const tl = ...` form; `member` is the inline
 // `window.__timelines["scene"] = ...` form, where the timeline is the member
 // expression itself.
-type TimelineRef = { kind: "identifier"; name: string } | { kind: "member"; node: any };
+type TimelineRef =
+  | { kind: "identifier"; name: string; initCall?: any }
+  | { kind: "member"; node: any; initCall?: any };
 
 interface TimelineDetection {
   /** Identifier name for the canonical form, else null for member/none. */
@@ -575,6 +802,7 @@ interface TimelineDetection {
   ref: TimelineRef | null;
   timelineCount: number;
   defaults?: TimelineDefaults;
+  declaration?: Pick<acorn.Node, "start" | "end">;
 }
 
 /** The static string key of a member access (`window.__timelines["scene"]` -> "scene"), else null. */
@@ -631,7 +859,10 @@ function extractTimelineDefaults(
     const key = propKeyName(prop);
     const val = resolveNode(prop.value, scope);
     if (key === "ease" && typeof val === "string") result.ease = val;
-    if (key === "duration" && typeof val === "number") result.duration = val;
+    if (key === "duration") {
+      if (typeof val === "number") result.duration = val;
+      else result.durationUnresolved = true;
+    }
   }
   return Object.keys(result).length > 0 ? result : undefined;
 }
@@ -641,57 +872,47 @@ function findTimelineVar(ast: any, scope?: ScopeBindings): TimelineDetection {
   let ref: TimelineRef | null = null;
   let timelineCount = 0;
   let defaults: TimelineDefaults | undefined;
+  let declaration: TimelineDetection["declaration"];
   const emptyScope: ScopeBindings = scope ?? new Map();
 
   acornWalk.simple(ast, {
     VariableDeclarator(node: any) {
-      if (isGsapTimelineCall(node.init)) {
+      const initCall = unwrapGsapTimelineCall(node.init);
+      if (initCall) {
         timelineCount += 1;
         if (!ref && node.id?.type === "Identifier") {
           timelineVar = node.id.name;
-          ref = { kind: "identifier", name: node.id.name };
-          defaults = extractTimelineDefaults(node.init, emptyScope);
+          ref = { kind: "identifier", name: node.id.name, initCall };
+          defaults = extractTimelineDefaults(initCall, emptyScope);
+          declaration = { start: node.start, end: node.end };
         }
       }
     },
     AssignmentExpression(node: any) {
-      if (isGsapTimelineCall(node.right)) {
+      const initCall = unwrapGsapTimelineCall(node.right);
+      if (initCall) {
         timelineCount += 1;
         if (!ref) {
           const left = node.left;
           if (left?.type === "Identifier") {
             timelineVar = left.name;
-            ref = { kind: "identifier", name: left.name };
-            defaults = extractTimelineDefaults(node.right, emptyScope);
+            ref = { kind: "identifier", name: left.name, initCall };
+            defaults = extractTimelineDefaults(initCall, emptyScope);
           } else if (isStaticMemberRef(left)) {
             // Inline form: `window.__timelines["scene"] = gsap.timeline(...)`.
-            ref = { kind: "member", node: left };
-            defaults = extractTimelineDefaults(node.right, emptyScope);
+            ref = { kind: "member", node: left, initCall };
+            defaults = extractTimelineDefaults(initCall, emptyScope);
           }
+          if (ref) declaration = { start: node.start, end: node.end };
         }
       }
     },
   });
 
-  return { timelineVar, ref, timelineCount, defaults };
+  return { timelineVar, ref, timelineCount, defaults, declaration };
 }
 
 // ── Tween call collection ─────────────────────────────────────────────────────
-
-/** Keys stored on dedicated GsapAnimation fields (not in properties/extras). */
-const BUILTIN_VAR_KEYS = new Set(["duration", "ease", "delay"]);
-/** Keys never preserved (callbacks / advanced patterns). */
-const DROPPED_VAR_KEYS = new Set(["onComplete", "onStart", "onUpdate", "onRepeat"]);
-/** Keys that go in `extras` — non-editable GSAP config that must survive round-trips. */
-const EXTRAS_KEYS = new Set([
-  "stagger",
-  "yoyo",
-  "repeat",
-  "repeatDelay",
-  "snap",
-  "overwrite",
-  "immediateRender",
-]);
 
 export interface TweenCallInfo {
   node: any;
@@ -699,6 +920,7 @@ export interface TweenCallInfo {
   ancestors: any[];
   method: GsapMethod;
   selector: string;
+  selectorPartial?: boolean;
   varsArg: any;
   fromArg?: any;
   positionArg?: any;
@@ -710,6 +932,7 @@ export interface TweenCallInfo {
 function isTimelineRootedCall(callNode: any, ref: TimelineRef): boolean {
   let obj = callNode.callee?.object;
   while (obj?.type === "CallExpression") {
+    if (ref.initCall && obj === ref.initCall) return true;
     obj = obj.callee?.object;
   }
   if (ref.kind === "identifier") return obj?.type === "Identifier" && obj.name === ref.name;
@@ -730,11 +953,12 @@ function findAllTweenCalls(
   targetBindings: TargetBindings,
 ): TweenCallInfo[] {
   const results: TweenCallInfo[] = [];
+  const ancestors: any[] = [];
 
   // fallow-ignore-next-line complexity
-  function visit(node: any, ancestors: readonly any[]): void {
+  function visit(node: any): void {
     if (!node || typeof node !== "object") return;
-    const nodeAncestors = [...ancestors, node];
+    ancestors.push(node);
 
     // Fire BEFORE children (pre-order) so chained outer calls come first.
     if (node.type === "CallExpression") {
@@ -759,11 +983,15 @@ function findAllTweenCalls(
       ) {
         const method = callee.property.name;
         const args = node.arguments;
+        const nodeAncestors = ancestors.slice();
         const selectorValue =
           args.length >= 1
             ? (resolveTargetSelector(args[0], nodeAncestors, scope, targetBindings) ??
               "__unresolved__")
             : "__unresolved__";
+        const partial = hasUnresolvedArrayPart(args[0], nodeAncestors, scope, targetBindings)
+          ? { selectorPartial: true }
+          : {};
 
         if (method === "fromTo" && args.length >= 3) {
           results.push({
@@ -771,6 +999,7 @@ function findAllTweenCalls(
             ancestors: nodeAncestors,
             method: "fromTo",
             selector: selectorValue,
+            ...partial,
             fromArg: args[1],
             varsArg: args[2],
             positionArg: args[3],
@@ -781,6 +1010,7 @@ function findAllTweenCalls(
             ancestors: nodeAncestors,
             method: method as GsapMethod,
             selector: selectorValue,
+            ...partial,
             varsArg: args[1],
             positionArg: args[2],
             ...(isGlobalSet ? { global: true } : {}),
@@ -789,22 +1019,24 @@ function findAllTweenCalls(
       }
     }
 
-    // Traverse children. Object.keys preserves insertion order, so callee
-    // comes before arguments in acorn's CallExpression nodes.
-    for (const key of Object.keys(node)) {
+    // Traverse children. Property iteration order preserves insertion order, so
+    // callee comes before arguments in acorn's CallExpression nodes.
+    for (const key in node) {
       if (key === "type" || key === "start" || key === "end" || key === "loc") continue;
       const child = (node as any)[key];
       if (Array.isArray(child)) {
-        for (const item of child) {
-          if (item && typeof item === "object" && item.type) visit(item, nodeAncestors);
+        for (let i = 0; i < child.length; i++) {
+          const item = child[i];
+          if (item && typeof item === "object" && item.type) visit(item);
         }
       } else if (child && typeof child === "object" && (child as any).type) {
-        visit(child, nodeAncestors);
+        visit(child);
       }
     }
+    ancestors.pop();
   }
 
-  visit(ast, []);
+  visit(ast);
   return results;
 }
 
@@ -812,9 +1044,14 @@ function findAllTweenCalls(
 
 const PERCENTAGE_KEY_RE = /^(\d+(?:\.\d+)?)%$/;
 
-function tryResolveStringProp(propValue: any, scope: ScopeBindings): string | undefined {
+function tryResolveStringProp(
+  propValue: any,
+  scope: ScopeBindings,
+  source?: string,
+): string | undefined {
   const val = resolveNode(propValue, scope);
-  return typeof val === "string" ? val : undefined;
+  if (typeof val === "string") return val;
+  return source === undefined ? undefined : `__raw:${source.slice(propValue.start, propValue.end)}`;
 }
 
 // fallow-ignore-next-line complexity
@@ -822,7 +1059,7 @@ function parsePercentageKeyframes(
   node: any,
   scope: ScopeBindings,
   source: string,
-): GsapKeyframesData {
+): GsapKeyframesData | undefined {
   const keyframes: GsapPercentageKeyframe[] = [];
   let ease: string | undefined;
   let easeEach: string | undefined;
@@ -834,6 +1071,7 @@ function parsePercentageKeyframes(
 
     const pctMatch = PERCENTAGE_KEY_RE.exec(key);
     if (pctMatch) {
+      if (!isPlainStep(prop.value)) return undefined;
       const percentage = Number.parseFloat(pctMatch[1] ?? "0");
       const record = objectExpressionToRecord(prop.value, scope, source);
       const properties: Record<string, number | string> = {};
@@ -841,15 +1079,25 @@ function parsePercentageKeyframes(
       for (const [k, v] of Object.entries(record)) {
         if (k === "ease" && typeof v === "string") {
           kfEase = v;
+        } else if (k === "duration") {
+          // `duration` is array-keyframe SEGMENT TIMING, not an animatable
+          // property. In a %-keyed object keyframe the % key owns timing, so a
+          // per-step `duration` is neither timing nor a property here. Skip it
+          // (parseObjectArrayKeyframes already does) — otherwise it surfaces as
+          // a bogus "duration" keyframe lane and gets round-tripped as a
+          // property, corrupting the tween on the next manual edit.
+          continue;
         } else if (typeof v === "number" || typeof v === "string") {
           properties[k] = v;
         }
       }
       keyframes.push({ percentage, properties, ...(kfEase ? { ease: kfEase } : {}) });
     } else if (key === "ease") {
-      ease = tryResolveStringProp(prop.value, scope) ?? ease;
+      ease = tryResolveStringProp(prop.value, scope, source) ?? ease;
     } else if (key === "easeEach") {
-      easeEach = tryResolveStringProp(prop.value, scope) ?? easeEach;
+      easeEach = tryResolveStringProp(prop.value, scope, source) ?? easeEach;
+    } else {
+      return undefined;
     }
   }
 
@@ -873,78 +1121,77 @@ function computeKeyframesTotalDuration(
     (p: any) => (p.key?.name ?? p.key?.value) === "keyframes",
   )?.value;
   if (!kfNode || kfNode.type !== "ArrayExpression") return undefined;
-  let total = 0;
+  const durations: unknown[] = [];
   for (const el of kfNode.elements ?? []) {
     if (!el || el.type !== "ObjectExpression") continue;
     const r = objectExpressionToRecord(el, scope, source);
-    if (typeof r.duration === "number") total += r.duration;
+    durations.push(r.duration);
   }
-  return total > 0 ? total : undefined;
+  return getObjectArrayKeyframeTiming(durations)?.totalDuration;
 }
+
+function staticKeyName(prop: any): string | undefined {
+  if (prop.type !== "ObjectProperty" && prop.type !== "Property") return undefined;
+  if (prop.method || (prop.kind && prop.kind !== "init")) return undefined;
+  const key = prop.computed
+    ? prop.key?.type === "Literal" && prop.key.value
+    : (prop.key?.name ?? prop.key?.value);
+  return typeof key === "string" ? key : undefined;
+}
+
+const isPlainObject = (node: any) =>
+  node?.type === "ObjectExpression" &&
+  (node.properties ?? []).every((p: any) => staticKeyName(p) !== undefined);
+
+const isPlainStep = (node: any) => node?.type === "Literal" || isPlainObject(node);
 
 // fallow-ignore-next-line complexity
 function parseObjectArrayKeyframes(
   node: any,
   scope: ScopeBindings,
   source: string,
-): GsapKeyframesData {
+): GsapKeyframesData | undefined {
   const elements = node.elements ?? [];
   const raw: Array<{
     properties: Record<string, number | string>;
-    duration?: number;
+    duration?: unknown;
     ease?: string;
   }> = [];
 
   for (const el of elements) {
-    if (!el || el.type !== "ObjectExpression") continue;
+    if (!isPlainObject(el)) return undefined;
     const record = objectExpressionToRecord(el, scope, source);
     const properties: Record<string, number | string> = {};
-    let duration: number | undefined;
+    let duration: unknown;
     let ease: string | undefined;
     for (const [k, v] of Object.entries(record)) {
-      if (k === "duration" && typeof v === "number") {
+      if (k === "duration") {
         duration = v;
       } else if (k === "ease" && typeof v === "string") {
         ease = v;
       } else if (typeof v === "number" || typeof v === "string") {
         properties[k] = v;
+      } else {
+        // A step flag (runBackwards: true) is no channel and a rewrite would drop it.
+        return undefined;
       }
     }
     raw.push({ properties, duration, ease });
   }
 
-  const totalDuration = raw.reduce((sum, r) => sum + (r.duration ?? 0), 0);
-  const keyframes: GsapPercentageKeyframe[] = [];
-
-  if (totalDuration > 0) {
-    let cumulative = 0;
-    for (const entry of raw) {
-      cumulative += entry.duration ?? 0;
-      const percentage = Math.round((cumulative / totalDuration) * 100);
-      keyframes.push({
-        percentage,
-        properties: entry.properties,
-        ...(entry.ease ? { ease: entry.ease } : {}),
-      });
-    }
-  } else {
-    for (let i = 0; i < raw.length; i++) {
-      const entry = raw[i];
-      if (!entry) continue;
-      const percentage = raw.length > 1 ? Math.round((i / (raw.length - 1)) * 100) : 0;
-      keyframes.push({
-        percentage,
-        properties: entry.properties,
-        ...(entry.ease ? { ease: entry.ease } : {}),
-      });
-    }
-  }
+  const timing = getObjectArrayKeyframeTiming(raw.map((entry) => entry.duration));
+  if (!timing) return undefined;
+  const keyframes: GsapPercentageKeyframe[] = raw.map((entry, index) => ({
+    percentage: timing.percentages[index]!,
+    properties: entry.properties,
+    ...(entry.ease ? { ease: entry.ease } : {}),
+  }));
 
   return { format: "object-array", keyframes };
 }
 
 // fallow-ignore-next-line complexity
-function parseSimpleArrayKeyframes(node: any, scope: ScopeBindings): GsapKeyframesData {
+function parseSimpleArrayKeyframes(node: any, scope: ScopeBindings): GsapKeyframesData | undefined {
   const arrayProps: Map<string, (number | string)[]> = new Map();
   let ease: string | undefined;
   let easeEach: string | undefined;
@@ -958,9 +1205,8 @@ function parseSimpleArrayKeyframes(node: any, scope: ScopeBindings): GsapKeyfram
       const values: (number | string)[] = [];
       for (const el of prop.value.elements ?? []) {
         const val = resolveNode(el, scope);
-        if (typeof val === "number" || typeof val === "string") {
-          values.push(val);
-        }
+        if (typeof val !== "number" && typeof val !== "string") return undefined;
+        values.push(val);
       }
       if (values.length > 0) arrayProps.set(key, values);
     } else if (key === "ease") {
@@ -970,21 +1216,9 @@ function parseSimpleArrayKeyframes(node: any, scope: ScopeBindings): GsapKeyfram
     }
   }
 
-  const maxLen = Math.max(...[...arrayProps.values()].map((a) => a.length), 0);
-  const keyframes: GsapPercentageKeyframe[] = [];
-
-  for (let i = 0; i < maxLen; i++) {
-    const percentage = maxLen > 1 ? Math.round((i / (maxLen - 1)) * 100) : 0;
-    const properties: Record<string, number | string> = {};
-    for (const [key, values] of arrayProps) {
-      if (i < values.length) properties[key] = values[i] as number | string;
-    }
-    keyframes.push({ percentage, properties });
-  }
-
   return {
     format: "simple-array",
-    keyframes,
+    keyframes: distributeArrayKeyframes(arrayProps),
     ...(ease ? { ease } : {}),
     ...(easeEach ? { easeEach } : {}),
   };
@@ -1005,6 +1239,7 @@ function parseKeyframesNode(
   if (node.type !== "ObjectExpression") return undefined;
 
   const props = node.properties ?? [];
+  if (!props.every((p: any) => staticKeyName(p) !== undefined)) return undefined;
   let hasPercentageKey = false;
   let hasArrayValue = false;
 
@@ -1038,7 +1273,7 @@ function parseMotionPathNode(
   node: any,
   scope: ScopeBindings,
   source: string,
-): MotionPathParseResult | undefined {
+): MotionPathParseResult | typeof UNREADABLE_MOTION_PATH | undefined {
   if (!node) return undefined;
 
   let pathNode: any;
@@ -1071,11 +1306,10 @@ function parseMotionPathNode(
   const elements = pathNode.elements ?? [];
   const coords: Array<{ x: number; y: number }> = [];
   for (const elem of elements) {
-    if (!elem || elem.type !== "ObjectExpression") continue;
+    if (!isPlainWaypointNode(elem)) return UNREADABLE_MOTION_PATH;
     const rec = objectExpressionToRecord(elem, scope, source);
-    const x = typeof rec.x === "number" ? rec.x : undefined;
-    const y = typeof rec.y === "number" ? rec.y : undefined;
-    if (x !== undefined && y !== undefined) coords.push({ x, y });
+    if (typeof rec.x !== "number" || typeof rec.y !== "number") return UNREADABLE_MOTION_PATH;
+    coords.push({ x: rec.x, y: rec.y });
   }
 
   return buildArcPath(coords, curviness, autoRotate, isCubic);
@@ -1088,7 +1322,9 @@ function tweenCallToAnimation(
   call: TweenCallInfo,
   scope: ScopeBindings,
   source: string,
+  identifierBindings: IdentifierBindingIndex,
 ): Omit<GsapAnimation, "id"> {
+  const provenance = readProvenance(call.node);
   const vars = objectExpressionToRecord(call.varsArg, scope, source);
   const properties: Record<string, number | string> = {};
   const extras: Record<string, unknown> = {};
@@ -1109,7 +1345,9 @@ function tweenCallToAnimation(
 
     if (key === "motionPath") {
       const mpNode = findPropertyNode(call.varsArg, "motionPath");
-      motionPathResult = parseMotionPathNode(mpNode, scope, source);
+      const parsedPath = parseMotionPathNode(mpNode, scope, source);
+      if (parsedPath === UNREADABLE_MOTION_PATH) hasUnresolvedKeyframes = true;
+      else motionPathResult = parsedPath;
       continue;
     }
 
@@ -1117,7 +1355,9 @@ function tweenCallToAnimation(
 
     if (EXTRAS_KEYS.has(key)) {
       const rawSource = extractRawPropertySource(call.varsArg, key, source);
-      if (rawSource !== undefined) {
+      if (provenance && (typeof val === "string" || typeof val === "number")) {
+        extras[key] = val;
+      } else if (rawSource !== undefined) {
         extras[key] = `__raw:${rawSource}`;
       } else if (val !== undefined) {
         extras[key] = val;
@@ -1130,10 +1370,6 @@ function tweenCallToAnimation(
     }
   }
 
-  if (keyframesData && typeof vars.easeEach === "string") {
-    keyframesData.easeEach = vars.easeEach as string;
-  }
-
   if (motionPathResult) {
     const { waypoints } = motionPathResult;
     if (!keyframesData) {
@@ -1141,7 +1377,7 @@ function tweenCallToAnimation(
         percentage: waypoints.length > 1 ? Math.round((i / (waypoints.length - 1)) * 100) : 0,
         properties: { x: wp.x, y: wp.y },
       }));
-      keyframesData = { format: "percentage", keyframes: kf };
+      keyframesData = { format: "percentage", keyframes: kf, fromMotionPath: true };
     } else {
       const kfs = keyframesData.keyframes;
       if (kfs.length === waypoints.length) {
@@ -1171,20 +1407,53 @@ function tweenCallToAnimation(
   const hasPositionArg = !!call.positionArg;
   const posVal = hasPositionArg ? extractLiteralValue(call.positionArg, scope) : 0;
   const position: number | string =
-    typeof posVal === "number" ? posVal : typeof posVal === "string" ? posVal : 0;
+    typeof posVal === "number"
+      ? posVal
+      : typeof posVal === "string"
+        ? posVal
+        : hasPositionArg
+          ? `__raw:${source.slice(call.positionArg.start, call.positionArg.end)}`
+          : 0;
   let duration = typeof vars.duration === "number" ? vars.duration : undefined;
   const ease = typeof vars.ease === "string" ? vars.ease : undefined;
 
-  if (duration === undefined && keyframesData) {
+  const durationUnresolved =
+    call.method !== "set" && duration === undefined && hasUnknownDuration(call.varsArg, scope);
+  if (duration === undefined && keyframesData && !durationUnresolved) {
     duration = computeKeyframesTotalDuration(call.varsArg, scope, source);
   }
 
   // Relabel object-proxy / empty-target tweens so they don't read as bare
   // __unresolved__: a dwell/hold spacer or an onUpdate-driven DOM channel (#5/#11).
   let selector = call.selector;
+  let targetIdentity: string | undefined;
   if (selector === "__unresolved__") {
-    const proxyLabel = describeProxyTarget(call.node.arguments?.[0], call.varsArg, scope);
-    if (proxyLabel) selector = proxyLabel;
+    const targetNode = call.node.arguments?.[0];
+    const proxyLabel = describeProxyTarget(targetNode, call.varsArg, scope);
+    if (proxyLabel) {
+      selector = proxyLabel;
+      if (targetNode?.type === "Identifier") {
+        const declaration = findVisibleIdentifierDeclaration(
+          targetNode.name,
+          call.ancestors,
+          identifierBindings,
+          call.node.start,
+        );
+        if (
+          declaration?.node.init?.type === "ObjectExpression" &&
+          !identifierBindings.reassignedDeclarations.has(declaration.node)
+        ) {
+          const declarationProvenance =
+            readProvenance(declaration.scopeNode) ?? readProvenance(declaration.expandedScopeNode);
+          const instanceIdentity =
+            declarationProvenance &&
+            (declarationProvenance.kind === "helper" || declarationProvenance.kind === "loop")
+              ? `:${declarationProvenance.kind}:${declarationProvenance.callSite ?? ""}:${declarationProvenance.iteration ?? ""}`
+              : "";
+          targetIdentity = `proxy:${targetNode.name}@${declaration.node.start}${instanceIdentity}`;
+        }
+      }
+    }
   }
 
   const anim: Omit<GsapAnimation, "id"> = {
@@ -1196,6 +1465,11 @@ function tweenCallToAnimation(
     duration,
     ease,
   };
+  if (
+    ["stagger", "repeat", "repeatDelay", "delay"].some((key) => findPropertyNode(call.varsArg, key))
+  )
+    anim.inspectionTiming = inspectionTiming(call.varsArg, scope);
+  if (targetIdentity) anim.targetIdentity = targetIdentity;
   if (!hasPositionArg) anim.implicitPosition = true;
   let group = classifyTweenPropertyGroup(properties);
   if (!group && keyframesData) {
@@ -1211,43 +1485,77 @@ function tweenCallToAnimation(
   if (keyframesData) anim.keyframes = keyframesData;
   if (motionPathResult) anim.arcPath = motionPathResult.arcPath;
   if (hasUnresolvedKeyframes) anim.hasUnresolvedKeyframes = true;
+  if (varsMayHideKeys(call.varsArg)) anim.hasUnresolvedVars = true;
+  if (durationUnresolved) anim.durationUnresolved = true;
   if (selector === "__unresolved__") anim.hasUnresolvedSelector = true;
-  const provenance = readProvenance(call.node);
+  if (call.selectorPartial) anim.hasPartialSelector = true;
   if (provenance) anim.provenance = provenance;
   return anim;
 }
 
 // ── Stagger annotation (read path) ────────────────────────────────────────────
 
-/**
- * Pull the per-element stagger amount out of a captured `extras.stagger` value.
- * GSAP staggers are either a number (`0.08`) or an object (`{ each: 0.012, ... }`).
- * The value arrives here as the round-trip form `__raw:<source>`; we only need
- * the leading numeric / `each:` figure for the annotation. Returns undefined for
- * non-numeric (function) staggers — there's nothing honest to print.
- */
+function inspectionTiming(
+  varsNode: any,
+  scope: ScopeBindings,
+): NonNullable<GsapAnimation["inspectionTiming"]> {
+  const numeric = (key: string): number | null => {
+    const node = findPropertyNode(varsNode, key);
+    if (!node) return 0;
+    const value = resolveNode(node, scope);
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
+  };
+  const node = findPropertyNode(varsNode, "stagger");
+  let stagger: NonNullable<GsapAnimation["inspectionTiming"]>["stagger"] = { each: 0 };
+  if (node) {
+    const value = resolveNode(node, scope);
+    stagger = typeof value === "number" ? { each: value } : null;
+    if (
+      node.type === "ObjectExpression" &&
+      !(node.properties ?? []).some(
+        (p: any) =>
+          !["each", "amount", "from", "ease", "axis", "grid"].includes(propKeyName(p) ?? ""),
+      )
+    ) {
+      const each = resolveNode(findPropertyNode(node, "each"), scope);
+      const amount = resolveNode(findPropertyNode(node, "amount"), scope);
+      // Grid and axis distributions need runtime geometry.
+      if (!findPropertyNode(node, "grid") && !findPropertyNode(node, "axis")) {
+        if (typeof amount === "number") stagger = { amount };
+        else if (typeof each === "number") stagger = { each };
+      }
+    }
+  }
+  return {
+    repeat: numeric("repeat"),
+    repeatDelay: numeric("repeatDelay"),
+    delay: numeric("delay"),
+    stagger,
+  };
+}
+
 function staggerAmount(raw: unknown): number | undefined {
   if (typeof raw === "number") return raw;
   if (typeof raw !== "string") return undefined;
   const src = raw.startsWith("__raw:") ? raw.slice(6) : raw;
-  const m = /(?:each\s*:\s*)?(-?\d+(?:\.\d+)?)/.exec(src);
-  if (!m) return undefined;
-  const n = Number.parseFloat(m[1]!);
-  return Number.isFinite(n) ? n : undefined;
+  try {
+    const node = acorn.parseExpressionAt(src, 0, { ecmaVersion: "latest" });
+    if (src.slice(node.end).trim()) return undefined;
+    const value = resolveNode(
+      node.type === "ObjectExpression" ? findPropertyNode(node, "each") : node,
+      new Map(),
+    );
+    return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
-/** Rest-pose value GSAP animates to/from for an unspecified endpoint. */
 function restValue(prop: string): number {
   return prop === "opacity" || prop.startsWith("scale") ? 1 : 0;
 }
 
-/**
- * Honest from/to keyframes for a flat staggered tween, mirroring how a flat
- * tween renders: `from()` plays vars -> rest, `to()` plays rest -> vars, `fromTo`
- * plays its authored endpoints. A synthetic `stagger` channel rides on both
- * keyframes so the per-element cascade is visible even when the tween lands on
- * the rest pose (a 1->1 collection that would otherwise read as a no-op).
- */
+/** Studio reads these stops, including the rest pose. The CLI reports that pose as unresolved. */
 function staggeredKeyframes(
   anim: Omit<GsapAnimation, "id">,
   each: number,
@@ -1294,8 +1602,6 @@ function annotateStaggeredCollections(anims: Omit<GsapAnimation, "id">[]): void 
 }
 
 // ── Timeline position resolution ─────────────────────────────────────────────
-
-const GSAP_DEFAULT_DURATION = 0.5;
 
 // fallow-ignore-next-line complexity
 function resolvePositionString(pos: string, cursor: number, prevStart: number): number | null {
@@ -1428,10 +1734,15 @@ function applyTimelineDefaults(
   if (!defaults) return;
   for (const anim of anims) {
     if (anim.method === "set") continue;
-    if (anim.duration === undefined && defaults.duration !== undefined) {
-      anim.duration = defaults.duration;
+    if (anim.duration === undefined && !anim.durationUnresolved) {
+      if (defaults.duration !== undefined) anim.duration = defaults.duration;
+      else if (defaults.durationUnresolved) anim.durationUnresolved = true;
     }
-    if (anim.ease === undefined && defaults.ease !== undefined) {
+    if (
+      anim.ease === undefined &&
+      defaults.ease !== undefined &&
+      (!anim.keyframes || anim.keyframes.fromMotionPath)
+    ) {
       anim.ease = defaults.ease;
     }
   }
@@ -1496,6 +1807,9 @@ function resolveTimelinePositions(
 ): void {
   let cursor = 0;
   let prevStart = 0;
+  // Once a tween's start or duration is unknown, the timeline end is unknown:
+  // every later position that reads the cursor, the previous start or a label is unresolved.
+  let cursorKnown = true;
   const labels = new Map<string, number>();
   // Interleave addLabel definitions with tweens by source order so labels are
   // available exactly when later tweens reference them.
@@ -1505,6 +1819,7 @@ function resolveTimelinePositions(
   const defineLabel = (def: AddLabelDef): void => {
     let value: number;
     if (typeof def.position === "number") value = def.position;
+    else if (!cursorKnown) return;
     else if (typeof def.position === "string") {
       value = resolveLabelPosition(def.position, labels, cursor) ?? cursor;
     } else value = cursor; // no position ⇒ end of timeline
@@ -1527,8 +1842,11 @@ function resolveTimelinePositions(
     }
 
     const duration = anim.method === "set" ? 0 : (anim.duration ?? GSAP_DEFAULT_DURATION);
-    const start = resolveAnimStart(anim, cursor, prevStart, labels);
+    const readsCursor = anim.implicitPosition || typeof anim.position !== "number";
+    const start =
+      cursorKnown || !readsCursor ? resolveAnimStart(anim, cursor, prevStart, labels) : null;
 
+    if (start == null || anim.durationUnresolved) cursorKnown = false;
     if (start != null) {
       anim.resolvedStart = Math.max(0, start);
       prevStart = anim.resolvedStart;
@@ -1551,20 +1869,32 @@ function collectAddLabelDefs(
   scope: ScopeBindings,
   sortedCalls: TweenCallInfo[],
 ): AddLabelDef[] {
-  const callLocs = sortedCalls.map((c) => c.node.callee?.property?.loc?.start);
+  // Clones from the same expansion share __hfSiteStart (see tagTimelineCalls), so a
+  // label and a sibling tween can tie on site; __hfOrder is the tie-break, matching
+  // the source order tagTimelineCalls stamped them in.
+  const callKeys = sortedCalls.map((c) => ({
+    site: callSiteStart(c),
+    order: c.node.__hfOrder as number | undefined,
+  }));
+  const comesAfter = (
+    site: number | undefined,
+    order: number | undefined,
+    labelSite: number,
+    labelOrder: number | undefined,
+  ): boolean => {
+    if (site === undefined) return false;
+    if (site !== labelSite) return site > labelSite;
+    return (order ?? -Infinity) > (labelOrder ?? -Infinity);
+  };
   const defs: AddLabelDef[] = [];
   acornWalk.simple(ast, {
     // fallow-ignore-next-line complexity
     CallExpression(node: any) {
       const callee = node.callee;
-      const objMatches =
-        ref.kind === "identifier"
-          ? callee.object?.type === "Identifier" && callee.object.name === ref.name
-          : sameMemberAccess(callee.object, ref.node);
       if (
         callee?.type !== "MemberExpression" ||
-        !objMatches ||
-        callee.property?.name !== "addLabel"
+        callee.property?.name !== "addLabel" ||
+        !isTimelineRootedCall(node, ref)
       )
         return;
       const nameNode = node.arguments?.[0];
@@ -1574,14 +1904,13 @@ function collectAddLabelDefs(
       const posVal = resolveNode(node.arguments?.[1], scope);
       const position =
         typeof posVal === "number" || typeof posVal === "string" ? posVal : undefined;
-      const labelLoc = callee.property?.loc?.start;
+      // Same coordinate space as callSiteStart: a label cloned into an inlined
+      // helper keeps the declaration's own offset unless tagTimelineCalls stamped it.
+      const labelStart: number | undefined = node.__hfSiteStart ?? callee.property?.start;
+      const labelOrder: number | undefined = node.__hfOrder;
       let order = sortedCalls.length;
-      if (labelLoc) {
-        order = callLocs.findIndex(
-          (l) =>
-            l &&
-            (l.line > labelLoc.line || (l.line === labelLoc.line && l.column > labelLoc.column)),
-        );
+      if (labelStart !== undefined) {
+        order = callKeys.findIndex((k) => comesAfter(k.site, k.order, labelStart, labelOrder));
         if (order === -1) order = sortedCalls.length;
       }
       defs.push({ name, position, order });
@@ -1597,15 +1926,20 @@ function compareByLoc(a: TweenCallInfo, b: TweenCallInfo): number {
   return aLoc.line - bLoc.line || aLoc.column - bLoc.column;
 }
 
-// Inlined tweens carry a monotonic __hfOrder (clones share source loc, so loc
-// can't order them); they sort by that, after all literal (loc-ordered) tweens.
+// Clones of an inlined helper share source loc, so an inlined tween sorts at the top-level
+// statement that expanded it (__hfSiteStart), then by expansion order (__hfOrder).
+function callSiteStart(call: TweenCallInfo): number | undefined {
+  return call.node.__hfSiteStart ?? call.node.callee?.property?.start;
+}
+
 function compareCallOrder(a: TweenCallInfo, b: TweenCallInfo): number {
+  const aSite = callSiteStart(a);
+  const bSite = callSiteStart(b);
+  if (aSite !== undefined && bSite !== undefined && aSite !== bSite) return aSite - bSite;
   const ao = a.node.__hfOrder;
   const bo = b.node.__hfOrder;
-  if (ao === undefined && bo === undefined) return compareByLoc(a, b);
-  if (ao === undefined) return -1;
-  if (bo === undefined) return 1;
-  return ao - bo;
+  if (ao !== undefined && bo !== undefined) return ao - bo;
+  return compareByLoc(a, b);
 }
 
 function sortBySourcePosition(calls: TweenCallInfo[]): void {
@@ -1636,7 +1970,14 @@ export interface ParsedGsapAcornForWrite {
   ast: any;
   timelineVar: string;
   hasTimeline: boolean;
-  located: Array<{ id: string; call: TweenCallInfo; animation: GsapAnimation }>;
+  timelineDeclaration?: TimelineDetection["declaration"];
+  located: Array<{
+    id: string;
+    call: TweenCallInfo;
+    animation: GsapAnimation;
+    /** Read ids of the tweens this call makes when it runs more than once; list these, never `id`, which is private. */
+    sharedIds?: string[];
+  }>;
 }
 
 /**
@@ -1645,78 +1986,175 @@ export interface ParsedGsapAcornForWrite {
  */
 export function parseGsapScriptAcornForWrite(script: string): ParsedGsapAcornForWrite | null {
   try {
-    const ast = acorn.parse(script, {
-      ecmaVersion: "latest",
-      sourceType: "script",
-      locations: true,
-    });
+    const ast = parseProgram(script);
     const scope = collectScopeBindings(ast);
-    const targetBindings = collectTargetBindings(ast, scope);
+    const identifierBindings = collectIdentifierBindingIndex(ast);
+    const targetBindings = collectTargetBindings(ast, scope, identifierBindings);
     const detection = findTimelineVar(ast, scope);
     const ref: TimelineRef = detection.ref ?? { kind: "identifier", name: "tl" };
     const timelineVar = timelineRootSource(ref, script);
     const calls = findAllTweenCalls(ast, ref, scope, targetBindings);
     sortBySourcePosition(calls);
-    const rawAnims = calls.map((call) => tweenCallToAnimation(call, scope, script));
+    const rawAnims = calls.map((call) =>
+      tweenCallToAnimation(call, scope, script, identifierBindings),
+    );
     applyTimelineDefaults(rawAnims, detection.defaults);
-    resolveTimelinePositions(rawAnims);
+    resolveTimelinePositions(rawAnims, collectAddLabelDefs(ast, ref, scope, calls));
     const animations = assignStableIds(rawAnims);
-    const located = calls.map((call, i) => ({
-      id: animations[i]!.id,
-      call,
-      animation: animations[i]!,
-    }));
-    return { ast, timelineVar, hasTimeline: detection.ref !== null, located };
+    const readIds = calls.length ? readIdsBySourceCall(script, ast) : new Map();
+    const listed = new Set([...readIds.values()].flat());
+    const located = calls.map((call, i) =>
+      locateWithReadIds(
+        call,
+        animations[i]!,
+        readIds.get(call.node.callee?.property?.start) ?? [],
+        listed,
+      ),
+    );
+    return {
+      ast,
+      timelineVar,
+      hasTimeline: detection.ref !== null,
+      timelineDeclaration: detection.declaration,
+      located,
+    };
   } catch {
     return null;
   }
 }
 
+/** The located tween an edit by `animationId` targets; a call shared by several tweens is never one. */
+export function locateTween(
+  parsed: ParsedGsapAcornForWrite | null | undefined,
+  animationId: string,
+): ParsedGsapAcornForWrite["located"][number] | undefined {
+  return parsed?.located.find((l) => l.id === animationId && !l.sharedIds);
+}
+
+/** The ids the read parse gives the tweens each source call makes. */
+const readIdsMemo = new Map<string, ReadonlyMap<number | undefined, readonly string[]>>();
+
+function readIdsBySourceCall(
+  script: string,
+  ast: any,
+): ReadonlyMap<number | undefined, readonly string[]> {
+  return rememberReadIds(script, readIdsMemo.get(script) ?? computeReadIds(script, ast));
+}
+
+function rememberReadIds(
+  script: string,
+  byCall: ReadonlyMap<number | undefined, readonly string[]>,
+): ReadonlyMap<number | undefined, readonly string[]> {
+  readIdsMemo.delete(script);
+  readIdsMemo.set(script, byCall);
+  if (readIdsMemo.size > PARSE_MEMO_ENTRIES) readIdsMemo.delete(readIdsMemo.keys().next().value!);
+  return byCall;
+}
+
+function computeReadIds(script: string, ast: any): Map<number | undefined, string[]> {
+  try {
+    return idsBySourceCall(readModel(script, structuredClone(ast)));
+  } catch {
+    // A script the read parse rejects lists no tweens, so no read id can reach the write parse's.
+    return new Map();
+  }
+}
+
+function idsBySourceCall({
+  animations,
+  sourceCalls,
+}: ReadModel): Map<number | undefined, string[]> {
+  const byCall = new Map<number | undefined, string[]>();
+  animations.forEach((animation, i) => {
+    byCall.set(sourceCalls[i], [...(byCall.get(sourceCalls[i]) ?? []), animation.id]);
+  });
+  return byCall;
+}
+
+function locateWithReadIds(
+  call: TweenCallInfo,
+  animation: GsapAnimation,
+  readIds: readonly string[],
+  listed: ReadonlySet<string>,
+): ParsedGsapAcornForWrite["located"][number] {
+  if (readIds.length === 1)
+    return { id: readIds[0]!, call, animation: { ...animation, id: readIds[0]! } };
+  // NUL starts no selector, so a listed id never reaches a call the editor doesn't list as one tween.
+  const id = listed.has(animation.id) ? `\u0000${animation.id}` : animation.id;
+  return readIds.length > 1
+    ? { id, call, animation, sharedIds: [...readIds] }
+    : { id, call, animation };
+}
+
 // ── Public API ────────────────────────────────────────────────────────────────
+
+// Pure in `script`; a hit returns a copy, so one caller's edits never reach another's result.
+const PARSE_MEMO_ENTRIES = 4;
+const parseMemo = new Map<string, ParsedGsap>();
 
 /**
  * Browser-safe equivalent of `parseGsapScript` (gsapParser.ts).
  * Uses acorn + acorn-walk instead of recast + @babel/parser.
  */
-export function parseGsapScriptAcorn(script: string): ParsedGsap {
-  try {
-    const ast = acorn.parse(script, {
-      ecmaVersion: "latest",
-      sourceType: "script",
-      locations: true,
-    });
-    const scope = collectScopeBindings(ast);
-    const detection = findTimelineVar(ast, scope);
-    const ref: TimelineRef = detection.ref ?? { kind: "identifier", name: "tl" };
-    const timelineVar = timelineRootSource(ref, script);
-    // Expand helper-built / bounded-loop timelines before analysis so their
-    // tweens resolve at true positions (read path only — the write path keeps
-    // original source nodes). Degrades to the un-inlined AST on any failure.
-    // Only identifier timelines use the helper-built pattern; inline member
-    // timelines have nothing to inline, so skip to avoid mis-rooting on member refs.
-    if (ref.kind === "identifier") {
-      try {
-        inlineComputedTimelines(ast, timelineVar, (node) => resolveNode(node, scope));
-      } catch {
-        /* fall back to current behavior */
-      }
-    }
-    const targetBindings = collectTargetBindings(ast, scope);
-    const calls = findAllTweenCalls(ast, ref, scope, targetBindings);
-    sortBySourcePosition(calls);
-    const rawAnims = calls.map((call) => tweenCallToAnimation(call, scope, script));
-    applyTimelineDefaults(rawAnims, detection.defaults);
-    // Seed tween start-keyframes from gsap.set()/tl.set() pre-states (read-only
-    // enrichment; the write path keeps source untouched for round-trip parity).
-    seedSetStates(rawAnims, collectGsapSetStates(ast, scope, targetBindings, script));
-    const labelDefs = collectAddLabelDefs(ast, ref, scope, calls);
-    resolveTimelinePositions(rawAnims, labelDefs);
-    // Honesty pass (read path only): make staggered collection tweens read as
-    // real per-element motion instead of a flat no-op. Done after positions so
-    // duration is settled; before ids so the annotation is part of the id.
-    annotateStaggeredCollections(rawAnims);
-    const animations = assignStableIds(rawAnims);
+/** The script that holds a file's timeline: the first to declare one, else the first with tween calls. */
+export function findTimelineScript<T extends { textContent: string | null }>(
+  scripts: readonly T[],
+): T | null {
+  const text = (script: T) => script.textContent ?? "";
+  return (
+    scripts.find((script) => text(script).includes("gsap.timeline")) ??
+    scripts.find((script) => /\.(set|to)\(/.test(text(script))) ??
+    null
+  );
+}
 
+export function parseGsapScriptAcorn(script: string): ParsedGsap {
+  const parsed = parseMemo.get(script) ?? parseGsapScriptAcornUncached(script);
+  parseMemo.delete(script);
+  parseMemo.set(script, parsed);
+  if (parseMemo.size > PARSE_MEMO_ENTRIES) parseMemo.delete(parseMemo.keys().next().value!);
+  return structuredClone(parsed);
+}
+
+interface ReadModel {
+  animations: GsapAnimation[];
+  /** Source offset of the call each animation came from; an inlined helper's copies keep their call's offset. */
+  sourceCalls: Array<number | undefined>;
+  detection: TimelineDetection;
+  ref: TimelineRef;
+  timelineVar: string;
+}
+
+function readModel(script: string, ast: any = parseProgram(script)): ReadModel {
+  const scope = collectScopeBindings(ast);
+  const detection = findTimelineVar(ast, scope);
+  const ref: TimelineRef = detection.ref ?? { kind: "identifier", name: "tl" };
+  const timelineVar = timelineRootSource(ref, script);
+  // Helpers and bounded loops expand so their tweens read at true positions; member timelines have none.
+  if (ref.kind === "identifier") {
+    try {
+      inlineComputedTimelines(ast, timelineVar, (node) => resolveNode(node, scope));
+    } catch {
+      /* fall back to current behavior */
+    }
+  }
+  const identifierBindings = collectIdentifierBindingIndex(ast);
+  const targetBindings = collectTargetBindings(ast, scope, identifierBindings);
+  const { anims, calls } = readTimelineTweens(
+    { ast, script, scope, identifierBindings, targetBindings },
+    ref,
+    detection.defaults,
+    true,
+  );
+  const sourceCalls = calls.map((call) => call.node.callee?.property?.start);
+  return { animations: assignStableIds(anims), sourceCalls, detection, ref, timelineVar };
+}
+
+function parseGsapScriptAcornUncached(script: string): ParsedGsap {
+  try {
+    const model = readModel(script);
+    rememberReadIds(script, idsBySourceCall(model));
+    const { animations, detection, ref, timelineVar } = model;
     const declPattern =
       ref.kind === "identifier"
         ? `(?:const|let|var)\\s+${timelineVar}\\s*=\\s*gsap\\.timeline\\s*\\([^)]*\\)\\s*;?`
@@ -1748,6 +2186,140 @@ export function parseGsapScriptAcorn(script: string): ParsedGsap {
   }
 }
 
+export interface ReadContext {
+  ast: acorn.Program;
+  script: string;
+  scope: ScopeBindings;
+  identifierBindings: IdentifierBindingIndex;
+  targetBindings: TargetBindings;
+}
+
+/** The read-path tweens of one timeline, positioned on that timeline; base `gsap.set` holds only when asked. */
+export function readTimelineAnimations(
+  context: ReadContext,
+  ref: TimelineRef,
+  defaults: TimelineDefaults | undefined,
+  withGlobalSets: boolean,
+): Omit<GsapAnimation, "id">[] {
+  return readTimelineTweens(context, ref, defaults, withGlobalSets).anims;
+}
+
+function readTimelineTweens(
+  context: ReadContext,
+  ref: TimelineRef,
+  defaults: TimelineDefaults | undefined,
+  withGlobalSets: boolean,
+): { anims: Omit<GsapAnimation, "id">[]; calls: TweenCallInfo[] } {
+  const { ast, script, scope, identifierBindings, targetBindings } = context;
+  const calls = findAllTweenCalls(ast, ref, scope, targetBindings).filter(
+    (call) => withGlobalSets || !call.global,
+  );
+  sortBySourcePosition(calls);
+  const rawAnims = calls.map((call) =>
+    tweenCallToAnimation(call, scope, script, identifierBindings),
+  );
+  applyTimelineDefaults(rawAnims, defaults);
+  // Seed tween start-keyframes from gsap.set()/tl.set() pre-states (read-only
+  // enrichment; the write path keeps source untouched for round-trip parity).
+  seedSetStates(
+    rawAnims,
+    script.includes("set") ? collectGsapSetStates(ast, scope, targetBindings, script) : new Map(),
+  );
+  resolveTimelinePositions(
+    rawAnims,
+    script.includes("addLabel") ? collectAddLabelDefs(ast, ref, scope, calls) : [],
+  );
+  // Honesty pass (read path only): make staggered collection tweens read as
+  // real per-element motion instead of a flat no-op. Done after positions so
+  // duration is settled; before ids so the annotation is part of the id.
+  annotateStaggeredCollections(rawAnims);
+  return { anims: rawAnims, calls };
+}
+
+/** Source offset of the first timeline or standalone GSAP MotionPathPlugin tween. */
+export function gsapScriptMotionPathFirstUseIndex(script: string): number | null {
+  if (!script.includes("motionPath") && !script.includes("\\u") && !script.includes("\\x")) {
+    return null;
+  }
+  try {
+    const ast = parseProgram(script);
+    const scope = collectScopeBindings(ast);
+    const identifierBindings = collectIdentifierBindingIndex(ast);
+    const timelineRef = findTimelineVar(ast, scope).ref;
+    const timelineDeclarations = new Set<any>();
+    let firstUseIndex: number | null = null;
+
+    acornWalk.ancestor(ast, {
+      VariableDeclarator(node: any) {
+        if (node.id?.type === "Identifier" && isGsapTimelineCall(node.init)) {
+          timelineDeclarations.add(node);
+        }
+      },
+      AssignmentExpression(node: any, _: unknown, ancestors: any[]) {
+        if (node.left?.type === "Identifier" && isGsapTimelineCall(node.right)) {
+          const declaration = findVisibleIdentifierDeclaration(
+            node.left.name,
+            ancestors,
+            identifierBindings,
+            node.start,
+          );
+          if (declaration) timelineDeclarations.add(declaration.node);
+        }
+      },
+    } as any);
+
+    acornWalk.ancestor(ast, {
+      CallExpression(node: any, _: unknown, ancestors: any[]) {
+        const callee = node.callee;
+        const method = callee?.property?.name;
+        if (callee?.type !== "MemberExpression" || !GSAP_METHODS.has(method)) return;
+        let rootObject = callee.object;
+        while (rootObject?.type === "CallExpression") rootObject = rootObject.callee?.object;
+        const isGsapRooted = rootObject?.type === "Identifier" && rootObject.name === "gsap";
+        const visibleTimelineDeclaration =
+          rootObject?.type === "Identifier"
+            ? findVisibleIdentifierDeclaration(
+                rootObject.name,
+                ancestors,
+                identifierBindings,
+                node.start,
+              )
+            : undefined;
+        const isTimelineTween =
+          (timelineRef?.kind === "member" ? isTimelineRootedCall(node, timelineRef) : false) ||
+          (!!visibleTimelineDeclaration &&
+            timelineDeclarations.has(visibleTimelineDeclaration.node));
+        if (!isGsapRooted && !isTimelineTween) return;
+        const varsArgs =
+          method === "fromTo" ? [node.arguments?.[1], node.arguments?.[2]] : [node.arguments?.[1]];
+        if (
+          varsArgs.some((varsArg) => {
+            if (findPropertyNode(varsArg, "motionPath")) return true;
+            if (varsArg?.type !== "Identifier") return false;
+            const declaration = findVisibleIdentifierDeclaration(
+              varsArg.name,
+              ancestors,
+              identifierBindings,
+              node.start,
+            );
+            return !!findPropertyNode(declaration?.node.init, "motionPath");
+          })
+        )
+          firstUseIndex = firstUseIndex === null ? node.start : Math.min(firstUseIndex, node.start);
+      },
+    } as any);
+
+    return firstUseIndex;
+  } catch {
+    return null;
+  }
+}
+
+/** True when a timeline or standalone GSAP tween authors a MotionPathPlugin property. */
+export function gsapScriptUsesMotionPath(script: string): boolean {
+  return gsapScriptMotionPathFirstUseIndex(script) !== null;
+}
+
 // ── Label extraction (WS-C) ──────────────────────────────────────────────────
 
 export interface GsapLabelEntry {
@@ -1764,12 +2336,9 @@ export interface GsapLabelEntry {
  * Pure — no side effects, no DOM, no Date.now.
  */
 export function extractGsapLabels(script: string): GsapLabelEntry[] {
+  if (!script.includes("addLabel")) return [];
   try {
-    const ast = acorn.parse(script, {
-      ecmaVersion: "latest",
-      sourceType: "script",
-      locations: true,
-    });
+    const ast = parseProgram(script);
     const scope = collectScopeBindings(ast);
     const detection = findTimelineVar(ast, scope);
     const ref: TimelineRef = detection.ref ?? { kind: "identifier", name: "tl" };
@@ -1778,19 +2347,12 @@ export function extractGsapLabels(script: string): GsapLabelEntry[] {
 
     acornWalk.simple(ast, {
       // fallow-ignore-next-line complexity
-      ExpressionStatement(node: any) {
-        const expr = node.expression;
-        if (!expr || expr.type !== "CallExpression") return;
+      CallExpression(expr: any) {
         const callee = expr.callee;
-        // Match <timeline>.addLabel(...) for identifier or member timeline refs.
-        const objMatches =
-          ref.kind === "identifier"
-            ? callee.object?.type === "Identifier" && callee.object.name === ref.name
-            : sameMemberAccess(callee.object, ref.node);
         if (
           callee?.type !== "MemberExpression" ||
-          !objMatches ||
-          callee.property?.name !== "addLabel"
+          callee.property?.name !== "addLabel" ||
+          !isTimelineRootedCall(expr, ref)
         )
           return;
         const args = expr.arguments ?? [];
@@ -1811,3 +2373,22 @@ export function extractGsapLabels(script: string): GsapLabelEntry[] {
     return [];
   }
 }
+
+/** @internal For gsapTimelinesAcorn.ts, kept in its own module so the edit path's bundles skip it. */
+export const timelineReadInternals = {
+  parseProgram,
+  collectScopeBindings,
+  collectIdentifierBindingIndex,
+  collectTargetBindings,
+  assignStableIds,
+  timelineRootSource,
+  staticMemberKey,
+  extractTimelineDefaults,
+  isGsapTimelineCall,
+  unwrapGsapTimelineCall,
+  isStaticMemberRef,
+  sameMemberAccess,
+  isTimelineRootedCall,
+  resolveNode,
+};
+export type { ScopeBindings, TimelineDefaults, TimelineRef };

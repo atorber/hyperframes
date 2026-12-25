@@ -102,6 +102,58 @@ describe("validateOp with GSAP script", () => {
     if (!r.ok) expect(r.code).toBe("E_TARGET_NOT_FOUND");
   });
 
+  const helperScript = (calls: string) => `var tl = gsap.timeline({ paused: true });
+function show(p) { tl.to("[data-hf-id=\\"hf-box\\"]", { x: 100 }, p); }
+${calls}
+window.__timelines["t"] = tl;`;
+  const helperTweenId = (seconds: number) => `[data-hf-id="hf-box"]-to-${seconds * 1000}-position`;
+
+  it("setGsapTween → ok:true for a tween a helper builds once", () => {
+    const r = validateOp(fresh(helperScript("show(2);")), {
+      type: "setGsapTween",
+      animationId: helperTweenId(2),
+      properties: { duration: 3 },
+    });
+    expect(r.ok).toBe(true);
+  });
+
+  it("setGsapTween → E_TARGET_SHARED for a tween made by a helper called twice", () => {
+    const r = validateOp(fresh(helperScript("show(1);\nshow(2);")), {
+      type: "setGsapTween",
+      animationId: helperTweenId(2),
+      properties: { duration: 3 },
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.code).toBe("E_TARGET_SHARED");
+      expect(r.message).toContain(
+        "made by code that runs more than once (a helper or a loop); edit it in the script",
+      );
+    }
+  });
+
+  it("unrollDynamicAnimations → ok:true for a loop's shared tween", () => {
+    const script = `var tl = gsap.timeline({ paused: true });
+["[data-hf-id=\\"hf-box\\"]", "#b"].forEach(function (sel) { tl.to(sel, { x: 100 }, 1); });
+window.__timelines["t"] = tl;`;
+    const r = validateOp(fresh(script), {
+      type: "unrollDynamicAnimations",
+      animationId: "#b-to-1000-position",
+      elements: [{ selector: "#b", keyframes: [] }],
+    });
+    expect(r.ok).toBe(true);
+  });
+
+  it("unrollDynamicAnimations → E_TARGET_SHARED for a tween made by a helper called twice", () => {
+    const r = validateOp(fresh(helperScript("show(1);\nshow(2);")), {
+      type: "unrollDynamicAnimations",
+      animationId: helperTweenId(2),
+      elements: [{ selector: '[data-hf-id="hf-box"]', keyframes: [] }],
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.code).toBe("E_TARGET_SHARED");
+  });
+
   it("addLabel → ok:true", () => {
     expect(validateOp(fresh(), { type: "addLabel", name: "start", position: 0 }).ok).toBe(true);
   });
@@ -650,7 +702,7 @@ window.__timelines["t"] = tl;`;
     expect(newScript).toContain("#hero-2");
   });
 
-  it("spanning tween produces fromTo on new element", () => {
+  it("copies a spanning tween to the new element with its own timing", () => {
     const parsed = freshSplit();
     const result = applyOp(parsed, {
       type: "splitAnimations",
@@ -661,8 +713,8 @@ window.__timelines["t"] = tl;`;
       elementDuration: 4,
     });
     const newScript = String(result.forward[0]?.value ?? "");
-    expect(newScript).toContain(".fromTo(");
-    expect(newScript).toContain("#hero-2");
+    expect(newScript).toContain('tl.to("#hero", { x: 200, duration: 4 }, 0)');
+    expect(newScript).toContain('tl.to("#hero-2", { x: 200, duration: 4 }, 0)');
   });
 
   it("no-op when originalId not found", () => {
@@ -1081,7 +1133,61 @@ describe("handleSetTiming GSAP sync (CF2 #15/#16)", () => {
     expect(script).not.toMatch(/tl\.to\("#box",[^)]*\}, \d/);
   });
 
-  it("R5 #7: a clip with BOTH data-duration and data-end keeps data-end in sync on move", () => {
+  it("moving a scene carries its children's tweens, not chained, partly known or outside ones", () => {
+    const parsed =
+      parseMutable(`<div data-hf-id="hf-stage" data-hf-root style="width: 1280px; height: 720px">
+  <div id="scene" data-hf-id="hf-scene" data-start="1" data-duration="3"><h1 data-hf-id="hf-title">Hi</h1></div>
+  <div id="side" data-hf-id="hf-side" data-start="0" data-duration="5"></div>
+  <script>var tl = gsap.timeline({ paused: true });
+tl.from("#scene h1", { y: 20, duration: 1 }, 1);
+tl.to("#scene h1", { x: 5, duration: 1 });
+tl.to("#side", { y: 1, duration: 0.5 });
+tl.to(["#scene h1", window.logo], { x: 1, duration: 1 }, 2);
+tl.to("#side", { x: 5, duration: 1 }, 1);
+window.__timelines["t"] = tl;</script>
+</div>`);
+    applyOp(parsed, { type: "setTiming", target: "hf-scene", start: 3 });
+    const script = getScript(parsed);
+    expect(script).toContain('tl.from("#scene h1", { y: 20, duration: 1 }, 3);');
+    expect(script).toContain('tl.to("#scene h1", { x: 5, duration: 1 });');
+    expect(script).toContain('tl.to(["#scene h1", window.logo], { x: 1, duration: 1 }, 2);');
+    expect(script).toContain('tl.to("#side", { x: 5, duration: 1 }, 1);');
+    // Known limit: the chained outside tween stays unwritten, so it follows the moved content.
+    expect(script).toContain('tl.to("#side", { y: 1, duration: 0.5 });');
+  });
+
+  it("moving a clip syncs the timeline script even when a config script comes first", () => {
+    const parsed =
+      parseMutable(`<div data-hf-id="hf-stage" data-hf-root style="width: 1280px; height: 720px">
+  <div id="scene" data-hf-id="hf-scene" data-start="1" data-duration="3"><h1 data-hf-id="hf-title">Hi</h1></div>
+  <script>gsap.config({ nullTargetWarn: false });</script>
+  <script>var tl = gsap.timeline({ paused: true });
+tl.from("#scene h1", { y: 20, duration: 1 }, 1.5);
+window.__timelines["t"] = tl;</script>
+</div>`);
+    applyOp(parsed, { type: "setTiming", target: "hf-scene", start: 3 });
+    const html = serializeDocument(parsed);
+    expect(html).toContain("gsap.config({ nullTargetWarn: false });");
+    expect(html).toContain('tl.from("#scene h1", { y: 20, duration: 1 }, 3.5);');
+  });
+
+  it("moving a clip in a template-wrapped composition carries its tweens", () => {
+    const parsed = parseMutable(`<template id="card-template">
+  <div data-composition-id="card-comp" data-hf-id="hf-comp" data-width="1280" data-height="720">
+    <div id="card" data-hf-id="hf-card" data-start="1" data-duration="2"><h1 data-hf-id="hf-t">Hi</h1></div>
+    <script>var tl = gsap.timeline({ paused: true });
+tl.to("[data-hf-id=\\"hf-card\\"]", { x: 1, duration: 1 }, 1);
+tl.from("#card h1", { y: 20, duration: 1 }, 1.5);
+window.__timelines["card-comp"] = tl;</script>
+  </div>
+</template>`);
+    applyOp(parsed, { type: "setTiming", target: "hf-card", start: 3 });
+    const script = getScript(parsed);
+    expect(script).toContain("{ x: 1, duration: 1 }, 3);");
+    expect(script).toContain('tl.from("#card h1", { y: 20, duration: 1 }, 3.5);');
+  });
+
+  it("canonicalizes a clip carrying both authored duration and derived end", () => {
     const parsed = timingDoc(
       `data-start="1" data-duration="2" data-end="3"`,
       `tl.to("#box", { x: 1, duration: 2 }, 1);`,
@@ -1090,8 +1196,8 @@ describe("handleSetTiming GSAP sync (CF2 #15/#16)", () => {
     const el = parsed.document.querySelector('[data-hf-id="hf-box"]');
     expect(el?.getAttribute("data-start")).toBe("5");
     expect(el?.getAttribute("data-duration")).toBe("2");
-    // data-end recomputed (5 + 2); the bug left it stale at 3 → inverted clip.
-    expect(el?.getAttribute("data-end")).toBe("7");
+    // Source mutations retain authored duration and remove compiler-derived end.
+    expect(el?.getAttribute("data-end")).toBeNull();
   });
 });
 

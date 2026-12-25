@@ -1,3 +1,5 @@
+import { DEFAULT_CONFIG, resolvePageNavigationTimeout } from "@hyperframes/engine";
+import { failUsage } from "./commandResult.js";
 /**
  * Pure parsers for `hyperframes render` argv that aren't already shared
  * (fps, quality, format, variables live elsewhere). Lives separately so
@@ -9,9 +11,11 @@
  * `timeout: 0` footguns at the rate of "one per missing branch".
  */
 
-import { resolve, sep } from "node:path";
-import { type Stats } from "node:fs";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { parseFps } from "@hyperframes/core";
 import { errorBox } from "../ui/format.js";
+import { readCompositionFps } from "./compositionFps.js";
 
 // ── --browser-timeout ──────────────────────────────────────────────────
 
@@ -110,114 +114,44 @@ export function resolveBrowserTimeoutMsArg(raw: string | undefined): number | un
   if (!result.ok) {
     const { title, message, hint } = browserTimeoutErrorMessage(result.error);
     errorBox(title, message, hint);
-    process.exit(1);
+    failUsage();
   }
   return result.value;
 }
 
-// ── --composition ──────────────────────────────────────────────────────
-
-export type CompositionEntryParseError =
-  | { kind: "outside-project"; entryFile: string }
-  | { kind: "not-found"; entryFile: string }
-  | { kind: "not-a-file"; entryFile: string };
-
-export type CompositionEntryParseResult =
-  | { ok: true; value: string | undefined }
-  | { ok: false; error: CompositionEntryParseError };
-
-/**
- * Parse and validate `--composition <path>` into a project-relative
- * entry file (or `undefined` for the index.html default).
- *
- *   - `undefined` / `""` / `"."` / `"./"` → undefined (defaults to
- *     index.html). Issue #1199: the prior code threaded `.` straight
- *     through and the producer's `readFileSync` blew up with
- *     `EISDIR: illegal operation on a directory, read`.
- *   - Other strings are resolved against `projectDir`, checked for
- *     containment, existence, and isFile() via the injected `stat`
- *     adapter. The adapter shape lets unit tests inject fixtures
- *     without touching the filesystem.
- */
-export function parseCompositionEntryArg(
-  raw: string | undefined,
-  projectDir: string,
-  stat: (path: string) => Stats,
-): CompositionEntryParseResult {
-  const trimmed = raw?.trim().replace(/^\.\//, "") || undefined;
-  // Normalize the project-root shorthands to "no entry override" so the
-  // producer falls back to index.html instead of statSync-ing the dir
-  // and later blowing up with EISDIR inside readFileSync().
-  if (!trimmed || trimmed === ".") return { ok: true, value: undefined };
-
-  const absProjectDir = resolve(projectDir);
-  const entryPath = resolve(absProjectDir, trimmed);
-  // Trailing-separator guard: `startsWith` alone treats `/proj` as a
-  // prefix of `/proj-evil`, letting a sibling-directory escape through.
-  // Allow the resolved path to BE the project dir (already covered by
-  // the trimmed === "." branch above) or to live beneath it with a
-  // path separator.
-  if (entryPath !== absProjectDir && !entryPath.startsWith(absProjectDir + sep)) {
-    return { ok: false, error: { kind: "outside-project", entryFile: trimmed } };
-  }
-
-  let entryStat: Stats;
-  try {
-    entryStat = stat(entryPath);
-  } catch {
-    return { ok: false, error: { kind: "not-found", entryFile: trimmed } };
-  }
-  if (!entryStat.isFile()) {
-    // Directory paths slip past existsSync downstream and explode with
-    // `EISDIR: illegal operation on a directory, read` inside the
-    // producer's readFileSync. Reject here with an actionable message.
-    return { ok: false, error: { kind: "not-a-file", entryFile: trimmed } };
-  }
-  return { ok: true, value: trimmed };
+/** The page-load budget render uses, raised to a command's own longer `--timeout`. */
+export function pageNavigationTimeoutMs(minimumTimeoutMs = 0): number {
+  const configured = resolvePageNavigationTimeout();
+  return Math.max(
+    configured > 0 ? configured : DEFAULT_CONFIG.pageNavigationTimeout,
+    minimumTimeoutMs,
+  );
 }
 
-function compositionEntryErrorMessage(error: CompositionEntryParseError): {
-  title: string;
-  message: string;
-  hint?: string;
-} {
-  switch (error.kind) {
-    case "outside-project":
-      return {
-        title: "Invalid composition path",
-        message: `Entry file must stay inside the project directory: ${error.entryFile}`,
-      };
-    case "not-found":
-      return {
-        title: "Composition not found",
-        message: `"${error.entryFile}" does not exist in the project directory.`,
-        hint: "Pass a path to a .html file relative to the project root (e.g. compositions/intro.html).",
-      };
-    case "not-a-file":
-      return {
-        title: "Invalid composition path",
-        message: `"${error.entryFile}" is a directory, not an .html file.`,
-        hint: "Pass a path to a .html file (e.g. compositions/intro.html), or omit --composition to render index.html.",
-      };
-  }
-}
+// ── default fps ────────────────────────────────────────────────────────
 
 /**
- * Side-effecting wrapper around `parseCompositionEntryArg`. Exits the
- * process with a friendly error box on validation failure.
+ * Resolve the fps argument that local `render` should parse: explicit --fps,
+ * else the actual composition entry file's root data-fps when valid, else
+ * undefined so the caller can apply its final "30" default.
  */
-export function resolveCompositionEntryArg(
-  raw: string | undefined,
+export function resolveDefaultFpsArg(
+  explicitFps: string | undefined,
   projectDir: string,
-  stat: (path: string) => Stats,
+  indexPath: string,
+  entryFile: string | undefined,
 ): string | undefined {
-  const result = parseCompositionEntryArg(raw, projectDir, stat);
-  if (!result.ok) {
-    const { title, message, hint } = compositionEntryErrorMessage(result.error);
-    errorBox(title, message, hint);
-    process.exit(1);
+  if (explicitFps != null) return explicitFps;
+  try {
+    const fpsSourcePath = entryFile ? resolve(projectDir, entryFile) : indexPath;
+    const declared = readCompositionFps(readFileSync(fpsSourcePath, "utf8"));
+    if (declared != null && parseFps(declared).ok) {
+      return declared;
+    }
+  } catch {
+    // Unreadable composition file — fall back to the default fps in render.ts.
   }
-  return result.value;
+  return undefined;
 }
 
 export type GifLoopParseResult =
@@ -240,6 +174,34 @@ export function parseGifLoopArg(raw: string | undefined): GifLoopParseResult {
     return {
       ok: false,
       message: `Got "${raw}". GIF loop count must be an integer between 0 and 65535.`,
+    };
+  }
+  return { ok: true, value: parsed };
+}
+
+export type HlsSegmentSecondsParseResult =
+  | { ok: true; value: number | undefined }
+  | { ok: false; message: string };
+
+const MAX_HLS_SEGMENT_SECONDS = 60;
+
+/**
+ * Parse and validate `--hls-segment-seconds <n>` (HLS target segment length).
+ * Whole seconds only: the value becomes ffmpeg's `-hls_time`, which writes an
+ * integer `#EXT-X-TARGETDURATION`. Returns `{ ok: true, value: undefined }`
+ * when the flag is absent so the caller can apply the format-dependent default.
+ */
+export function parseHlsSegmentSecondsArg(raw: string | undefined): HlsSegmentSecondsParseResult {
+  if (raw === undefined) return { ok: true, value: undefined };
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return { ok: false, message: "HLS segment length must not be empty." };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > MAX_HLS_SEGMENT_SECONDS) {
+    return {
+      ok: false,
+      message: `Got "${raw}". HLS segment length must be a whole number of seconds between 1 and ${MAX_HLS_SEGMENT_SECONDS}.`,
     };
   }
   return { ok: true, value: parsed };

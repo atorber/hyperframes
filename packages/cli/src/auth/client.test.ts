@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { AuthClient, apiBaseUrl, buildAuthHeaders } from "./client.js";
+import {
+  AuthClient,
+  HEYGEN_CLI_SOURCE,
+  HEYGEN_CLI_SOURCE_HEADER,
+  HEYGEN_CLIENT_SOURCE,
+  HEYGEN_CLIENT_SOURCE_HEADER,
+  apiBaseUrl,
+  buildAuthHeaders,
+} from "./client.js";
 import { isAuthError } from "./errors.js";
 import type { ResolvedCredential } from "./resolver.js";
 
@@ -23,6 +31,27 @@ function makeClient(fetchImpl: typeof fetch): AuthClient {
   return new AuthClient({ baseUrl: "https://api.test.example", fetchImpl });
 }
 
+// getCurrentUser is expected to reject with a specific auth-error code.
+async function expectAuthCode(promise: Promise<unknown>, code: string): Promise<void> {
+  await expect(promise).rejects.toSatisfy(
+    (err) => isAuthError(err) && (err as { code: string }).code === code,
+  );
+}
+
+// getCurrentUser is expected to reject; assertMessage inspects the scrubbed message.
+async function expectRejectionMessage(
+  client: AuthClient,
+  assertMessage: (msg: string) => void,
+): Promise<void> {
+  try {
+    await client.getCurrentUser(apiKeyCred());
+  } catch (err) {
+    assertMessage((err as Error).message);
+    return;
+  }
+  throw new Error("expected rejection");
+}
+
 describe("auth/client", () => {
   const original = process.env["HEYGEN_API_URL"];
 
@@ -40,8 +69,8 @@ describe("auth/client", () => {
   });
 
   it("apiBaseUrl honors HEYGEN_API_URL and strips trailing slash", () => {
-    process.env["HEYGEN_API_URL"] = "https://api.dev.heygen.com/";
-    expect(apiBaseUrl()).toBe("https://api.dev.heygen.com");
+    process.env["HEYGEN_API_URL"] = "https://api.example.test/";
+    expect(apiBaseUrl()).toBe("https://api.example.test");
   });
 
   it("buildAuthHeaders uses Bearer for oauth", () => {
@@ -51,11 +80,18 @@ describe("auth/client", () => {
       source: "file_json",
       refreshable: false,
     };
-    expect(buildAuthHeaders(cred)).toEqual({ authorization: "Bearer at_123" });
+    expect(buildAuthHeaders(cred)).toEqual({
+      authorization: "Bearer at_123",
+      [HEYGEN_CLI_SOURCE_HEADER]: HEYGEN_CLI_SOURCE,
+      [HEYGEN_CLIENT_SOURCE_HEADER]: HEYGEN_CLIENT_SOURCE,
+    });
   });
 
-  it("buildAuthHeaders uses x-api-key for api_key", () => {
-    expect(buildAuthHeaders(apiKeyCred())).toEqual({ "x-api-key": "hg_x" });
+  it("buildAuthHeaders uses x-api-key for api_key, without the cli-source header but with the tool tag", () => {
+    expect(buildAuthHeaders(apiKeyCred())).toEqual({
+      "x-api-key": "hg_x",
+      [HEYGEN_CLIENT_SOURCE_HEADER]: HEYGEN_CLIENT_SOURCE,
+    });
   });
 
   it("getCurrentUser parses a wrapped {data: {...}} payload", async () => {
@@ -94,16 +130,12 @@ describe("auth/client", () => {
 
   it("getCurrentUser throws ErrUnauthenticated on 401", async () => {
     const client = makeClient(textFetch("invalid token", 401));
-    await expect(client.getCurrentUser(apiKeyCred())).rejects.toSatisfy((err) => {
-      return isAuthError(err) && (err as { code: string }).code === "UNAUTHENTICATED";
-    });
+    await expectAuthCode(client.getCurrentUser(apiKeyCred()), "UNAUTHENTICATED");
   });
 
   it("getCurrentUser throws ErrApi on 5xx", async () => {
     const client = makeClient(textFetch("upstream", 503));
-    await expect(client.getCurrentUser(apiKeyCred())).rejects.toSatisfy((err) => {
-      return isAuthError(err) && (err as { code: string }).code === "API_ERROR";
-    });
+    await expectAuthCode(client.getCurrentUser(apiKeyCred()), "API_ERROR");
   });
 
   it("getCurrentUser throws ErrApi when 2xx body is not valid JSON", async () => {
@@ -113,9 +145,7 @@ describe("auth/client", () => {
         headers: { "content-type": "text/html" },
       })) as unknown as typeof fetch;
     const client = makeClient(fetchImpl);
-    await expect(client.getCurrentUser(apiKeyCred())).rejects.toSatisfy((err) => {
-      return isAuthError(err) && (err as { code: string }).code === "API_ERROR";
-    });
+    await expectAuthCode(client.getCurrentUser(apiKeyCred()), "API_ERROR");
   });
 
   it("getCurrentUser returns empty UserInfo when payload.data is an array", async () => {
@@ -130,15 +160,10 @@ describe("auth/client", () => {
       401,
     );
     const client = makeClient(fetchImpl);
-    try {
-      await client.getCurrentUser(apiKeyCred());
-    } catch (err) {
-      const msg = (err as Error).message;
+    await expectRejectionMessage(client, (msg) => {
       expect(msg).not.toContain("hg_supersecret_abc123");
       expect(msg).toContain("<redacted>");
-      return;
-    }
-    throw new Error("expected rejection");
+    });
   });
 
   it("getCurrentUser redacts the full Authorization: Bearer value (not just the scheme)", async () => {
@@ -147,16 +172,11 @@ describe("auth/client", () => {
       401,
     );
     const client = makeClient(fetchImpl);
-    try {
-      await client.getCurrentUser(apiKeyCred());
-    } catch (err) {
-      const msg = (err as Error).message;
+    await expectRejectionMessage(client, (msg) => {
       expect(msg).not.toContain("at_opaque_secret_999");
       expect(msg).not.toContain("Bearer at_opaque_secret_999");
       expect(msg).toContain("<redacted>");
-      return;
-    }
-    throw new Error("expected rejection");
+    });
   });
 
   it("getCurrentUser retries once on 401 when refresh hook is configured for OAuth", async () => {
@@ -286,5 +306,28 @@ describe("auth/client", () => {
       refreshable: false,
     });
     expect(captured["authorization"]).toBe("Bearer at_xyz");
+  });
+
+  it("turns a request that never got an answer into a named network failure", async () => {
+    const offline = (async () => {
+      throw new TypeError("fetch failed", {
+        cause: Object.assign(new Error("getaddrinfo EAI_AGAIN api.test.example"), {
+          code: "EAI_AGAIN",
+        }),
+      });
+    }) as unknown as typeof fetch;
+    await expectRejectionMessage(makeClient(offline), (msg) =>
+      expect(msg).toMatch(/^Could not reach api\.test\.example: .*offline/),
+    );
+  });
+
+  it("bounds the account request so an unreachable host fails in seconds", async () => {
+    let signal: AbortSignal | null | undefined;
+    const capture = (async (_url: string, init?: RequestInit) => {
+      signal = init?.signal;
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch;
+    await makeClient(capture).getCurrentUser(apiKeyCred());
+    expect(signal).toBeInstanceOf(AbortSignal);
   });
 });

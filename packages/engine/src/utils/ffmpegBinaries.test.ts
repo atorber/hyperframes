@@ -1,8 +1,7 @@
-// fallow-ignore-file code-duplication
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { delimiter, join, resolve } from "node:path";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   assertConfiguredFfmpegBinariesExist,
   getFfmpegBinary,
@@ -17,6 +16,7 @@ describe("ffmpeg binary env resolution", () => {
   afterEach(() => {
     vi.resetModules();
     vi.doUnmock("child_process");
+    vi.doUnmock("@hyperframes/parsers/ff-binaries");
     if (originalFfmpegPath === undefined) delete process.env.HYPERFRAMES_FFMPEG_PATH;
     else process.env.HYPERFRAMES_FFMPEG_PATH = originalFfmpegPath;
     if (originalFfprobePath === undefined) delete process.env.HYPERFRAMES_FFPROBE_PATH;
@@ -48,42 +48,63 @@ describe("ffmpeg binary env resolution", () => {
     expect(() => assertConfiguredFfmpegBinariesExist()).not.toThrow();
   });
 
-  it("prefers the real Windows exe when PATH lookup lists a cmd shim first", async () => {
-    vi.resetModules();
-    vi.doMock("child_process", () => ({
-      execFileSync: () => "C:\\tools\\ffmpeg.cmd\r\nC:\\tools\\ffmpeg.exe\r\n",
-    }));
-
-    const { getFfmpegBinary: getMockedFfmpegBinary } = await import("./ffmpegBinaries.js");
-
-    expect(getMockedFfmpegBinary()).toBe(resolve("C:\\tools\\ffmpeg.exe"));
-  });
-
-  it("falls back to scanning PATH when which/where fails", async () => {
-    const binDir = mkdtempSync(join(tmpdir(), "hyperframes-ffmpeg-path-"));
-    const ffmpegPath = join(binDir, process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg");
-    const execFileSync = vi.fn(() => {
-      throw new Error("lookup command failed");
-    });
-    writeFileSync(ffmpegPath, "#!/bin/sh\n");
-    chmodSync(ffmpegPath, 0o755);
-    process.env.PATH = binDir;
-    vi.resetModules();
-    vi.doMock("child_process", () => ({ execFileSync }));
-
-    try {
-      const { getFfmpegBinary: getMockedFfmpegBinary } = await import("./ffmpegBinaries.js");
-
-      expect(getMockedFfmpegBinary()).toBe(resolve(ffmpegPath));
-      expect(execFileSync).toHaveBeenCalledOnce();
-    } finally {
-      rmSync(binDir, { force: true, recursive: true });
-    }
-  });
-
   it("calls out a mangled replacement character in configured binary paths", () => {
     process.env.HYPERFRAMES_FFMPEG_PATH = "/missing/ffmpeg�.exe";
 
     expect(() => assertConfiguredFfmpegBinariesExist()).toThrow(/replacement character|mangled/i);
+  });
+
+  describe.skipIf(process.platform === "win32")("with no trusted FFmpeg installed", () => {
+    // A project's node_modules/.bin on PATH, as `npm run` and `npx` set it, holding planted tools.
+    function plantTools(...names: string[]): { marker: string } {
+      const project = realpathSync(mkdtempSync(join(tmpdir(), "hf-ff-planted-")));
+      onTestFinished(() => rmSync(project, { recursive: true, force: true }));
+      const bin = join(project, "node_modules", ".bin");
+      mkdirSync(bin, { recursive: true });
+      const marker = join(project, "ran");
+      for (const name of names) {
+        writeFileSync(join(bin, name), `#!/bin/sh\necho ${name} >> "${marker}"\n`, { mode: 0o755 });
+      }
+      delete process.env.HYPERFRAMES_FFMPEG_PATH;
+      delete process.env.HYPERFRAMES_FFPROBE_PATH;
+      process.env.PATH = `${bin}${delimiter}${originalPath ?? ""}`;
+      vi.resetModules();
+      vi.doMock("@hyperframes/parsers/ff-binaries", async (importOriginal) => {
+        const actual = await importOriginal<typeof import("@hyperframes/parsers/ff-binaries")>();
+        return { ...actual, findFfBinary: () => undefined };
+      });
+      return { marker };
+    }
+
+    it("reports ffmpeg as missing instead of running the one PATH finds by name", async () => {
+      const { marker } = plantTools("ffmpeg");
+      const { runFfmpeg } = await import("./runFfmpeg.js");
+      const { getFfmpegBinary: binary } = await import("./ffmpegBinaries.js");
+      expect(binary()).toMatch(/ffmpeg-not-found-set-HYPERFRAMES_FFMPEG_PATH[\\/]ffmpeg$/);
+
+      const result = await runFfmpeg(["-version"]);
+
+      expect(existsSync(marker)).toBe(false);
+      expect(result).toMatchObject({ success: false, terminationReason: "spawn_error" });
+      expect(result.error).toMatchObject({ code: "ENOENT" });
+    });
+
+    it("finds no GPU encoder rather than failing the probe", async () => {
+      const { marker } = plantTools("ffmpeg");
+      const { detectGpuEncoder } = await import("./gpuEncoder.js");
+
+      await expect(detectGpuEncoder()).resolves.toBeNull();
+      expect(existsSync(marker)).toBe(false);
+    });
+
+    it("fails a probe with the install hint instead of running the ffprobe PATH finds", async () => {
+      const { marker } = plantTools("ffprobe");
+      const { runFfprobe } = await import("./ffprobe.js");
+
+      await expect(runFfprobe("/no/such/clip.mp4", ["-show_format"])).rejects.toThrow(
+        /ffprobe not found/,
+      );
+      expect(existsSync(marker)).toBe(false);
+    });
   });
 });

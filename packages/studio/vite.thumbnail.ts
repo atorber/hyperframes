@@ -1,9 +1,5 @@
-interface ThumbnailPreviewPage {
-  evaluate<TArg, TResult>(
-    fn: (arg: TArg) => TResult | Promise<TResult>,
-    arg: TArg,
-  ): Promise<TResult>;
-}
+/** The one call this module makes on a page: run `fn` there with the seek time. */
+type ThumbnailPreviewPage = { evaluate<T>(fn: (time: number) => T, time: number): Promise<T> };
 
 type SeekResult = "player" | "timelines" | "none";
 

@@ -1,5 +1,13 @@
+import { revealClip } from "@hyperframes/core/runtime/clip-reveal";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { usePlayerStore, liveTime } from "../player/store/playerStore";
+import { frameToSeconds, secondsToFrame } from "../player/lib/time";
+import { useLinkedClipPreferences } from "../utils/linkedClipPreferences";
+import { previewFrameOpaque } from "../player/lib/previewChannel";
+import { previewStageSize } from "../player/lib/bridgePlayback";
+import { getIframeGsap, type IframeGsap } from "./gsapShared";
+import { drawPreviewDraft, endPreviewDraft } from "../components/editor/previewDrafts";
+import type { EditingGestureBase } from "@hyperframes/core/runtime/editing-port";
 
 export interface GestureSample {
   time: number;
@@ -28,40 +36,37 @@ interface BasePosition {
 }
 
 interface GsapRuntime {
-  seek: (t: number) => void;
-  set: (target: string, vars: Record<string, number | string>) => void;
-  selector: string;
+  timeline: { seek: (t: number) => void };
+  gsap: { set: (target: Element, vars: Record<string, number | string>) => void };
   element: HTMLElement;
   startTime: number;
   maxSeekTime: number;
   savedVisibility: string;
   savedTranslate: string;
+  putMarkBack: (() => void) | null;
 }
 
 // ---------------------------------------------------------------------------
 // Extracted helpers — pure functions, no refs, no React.
 // ---------------------------------------------------------------------------
 
-function readBasePosition(element: HTMLElement, iframeEl: HTMLIFrameElement): BasePosition {
+const baseReader = (base: EditingGestureBase): IframeGsap => ({
+  getProperty: (_element, prop) =>
+    ({ x: base.x, y: base.y, opacity: base.opacity, scaleX: base.scale })[prop] ?? Number.NaN,
+});
+
+function readBasePosition(element: HTMLElement, gsap: IframeGsap | null): BasePosition {
   let baseOpacity = 1;
   let baseScale = 1;
   let baseX = 0;
   let baseY = 0;
 
-  try {
-    const gsap = (
-      iframeEl.contentWindow as Window & {
-        gsap?: { getProperty: (el: Element, prop: string) => number };
-      }
-    ).gsap;
-    if (gsap?.getProperty) {
-      baseOpacity = Number(gsap.getProperty(element, "opacity")) || 1;
-      baseScale = Number(gsap.getProperty(element, "scaleX")) || 1;
-      baseX = Number(gsap.getProperty(element, "x")) || 0;
-      baseY = Number(gsap.getProperty(element, "y")) || 0;
-    }
-  } catch {
-    /* cross-origin guard */
+  if (gsap) {
+    baseOpacity = Number(gsap.getProperty(element, "opacity")) || 1;
+    const scale = Number(gsap.getProperty(element, "scaleX"));
+    baseScale = Number.isFinite(scale) ? scale : 1;
+    baseX = Number(gsap.getProperty(element, "x")) || 0;
+    baseY = Number(gsap.getProperty(element, "y")) || 0;
   }
 
   // Path-offset CSS vars live on the element regardless of whether
@@ -80,12 +85,11 @@ function readBasePosition(element: HTMLElement, iframeEl: HTMLIFrameElement): Ba
 function connectGsapRuntime(
   element: HTMLElement,
   iframeEl: HTMLIFrameElement,
-  selector: string | null,
-  elementEndTime: number | undefined,
+  recordingEnd: number,
 ): GsapRuntime | null {
   try {
     const win = iframeEl.contentWindow as Window & {
-      gsap?: { set: (t: string, v: Record<string, number | string>) => void };
+      gsap?: { set: (t: Element, v: Record<string, number | string>) => void };
       __timelines?: Record<string, { seek: (t: number) => void; duration: () => number }>;
       __player?: { getTime: () => number };
     };
@@ -97,18 +101,16 @@ function connectGsapRuntime(
           ([key, value]) => key !== "__proxied" && typeof value?.seek === "function",
         )?.[1] ?? null)
       : null;
-    if (win?.gsap?.set && tl?.seek && selector) {
-      const tlDuration = tl.duration();
+    if (win?.gsap?.set && tl?.seek && element.id) {
       return {
-        seek: tl.seek.bind(tl),
-        set: win.gsap.set.bind(win.gsap),
-        selector,
+        timeline: tl,
+        gsap: win.gsap,
         element,
         startTime: win.__player?.getTime() ?? 0,
-        maxSeekTime:
-          elementEndTime != null && elementEndTime < tlDuration ? elementEndTime : tlDuration,
+        maxSeekTime: recordingEnd,
         savedVisibility: element.style.visibility,
         savedTranslate: element.style.getPropertyValue("translate"),
+        putMarkBack: null,
       };
     }
   } catch {
@@ -123,10 +125,11 @@ function applyRuntimePreview(
   properties: Record<string, number>,
 ): void {
   const seekTime = Math.min(runtime.startTime + time, runtime.maxSeekTime);
-  runtime.seek(seekTime);
+  runtime.timeline.seek(seekTime);
   runtime.element.style.setProperty("translate", "none");
-  runtime.set(runtime.selector, { ...properties });
-  runtime.element.style.visibility = "visible";
+  runtime.gsap.set(runtime.element, { ...properties });
+  const putMarkBack = revealClip(runtime.element);
+  runtime.putMarkBack ??= putMarkBack;
   liveTime.notify(seekTime);
   usePlayerStore.getState().setCurrentTime(seekTime);
 }
@@ -139,12 +142,29 @@ function recordSample(r: RecordingRefs, time: number, properties: Record<string,
   // stripStudioEditsFromTarget in studio-api), so the keyframes must already
   // include it. Subtracting it made the committed gesture play shoved off by the
   // offset (the offset was removed twice).
-  r.samples.push({ time, properties: { ...properties } });
+  const fps = useLinkedClipPreferences.getState().compositionFps;
+  let frame = secondsToFrame(time, fps);
+  if (frameToSeconds(frame, fps) > r.lastTime + 1e-9) frame = Math.max(0, frame - 1);
+  const sample = { time: frameToSeconds(frame, fps), properties: { ...properties } };
+  const lastIndex = r.samples.length - 1;
+  const lastSample = r.samples[lastIndex];
+  // Gesture events follow the display refresh rate (often 60/120Hz), but the
+  // composition has its own frame rate. Keep the latest pointer state for each
+  // output frame so recording cannot create visually indistinguishable piles.
+  if (lastSample?.time === sample.time) {
+    r.samples[lastIndex] = sample;
+  } else {
+    r.samples.push(sample);
+  }
   r.trail.push({ x: r.pointer.x, y: r.pointer.y });
 }
 
-function computeIframeScale(iframeEl: HTMLIFrameElement): number {
+function computeIframeScale(iframeEl: HTMLIFrameElement): number | null {
   const iframeRect = iframeEl.getBoundingClientRect();
+  if (previewFrameOpaque(iframeEl)) {
+    const stage = previewStageSize(iframeEl);
+    return stage && stage.width > 0 ? iframeRect.width / stage.width : null;
+  }
   const doc = iframeEl.contentDocument;
   const root = doc?.querySelector<HTMLElement>("[data-composition-id]") ?? doc?.documentElement;
   const declaredWidth = Number(root?.getAttribute("data-width")) || 1920;
@@ -202,6 +222,9 @@ function resolveGestureProperties(
 // ---------------------------------------------------------------------------
 
 interface RecordingRefs {
+  /** A sealed frame's stand-in, whose draft shows the recording live. */
+  drawsOn: HTMLElement | null;
+  drawsProps: boolean;
   pointer: { x: number; y: number };
   startPointer: { x: number; y: number };
   hasMoved: boolean;
@@ -216,6 +239,10 @@ interface RecordingRefs {
   samples: GestureSample[];
   trail: Array<{ x: number; y: number }>;
   cleanup: (() => void) | null;
+  /** Where a recording without the in-frame runtime moves the film's playhead. */
+  playhead: { start: number; end: number } | null;
+  /** Recording time at the layer's end: a sample past it would outlast what the playhead shows. */
+  lastTime: number;
 }
 
 function createRecordingRefs(): RecordingRefs {
@@ -234,7 +261,41 @@ function createRecordingRefs(): RecordingRefs {
     samples: [],
     trail: [],
     cleanup: null,
+    playhead: null,
+    lastTime: Infinity,
+    drawsOn: null,
+    drawsProps: false,
   };
+}
+
+function drawSealedSample(r: RecordingRefs, seconds: number, values: Record<string, number>) {
+  if (!r.drawsOn || !r.drawsProps) return usePlayerStore.getState().requestSeek(seconds);
+  drawPreviewDraft(r.drawsOn, { translate: null, props: { seconds, values } });
+  liveTime.notify(seconds);
+  usePlayerStore.getState().setCurrentTime(seconds);
+}
+
+function releaseRuntimePreview(r: RecordingRefs): void {
+  if (r.drawsOn) endPreviewDraft(r.drawsOn, r.drawsProps ? "clear" : "restore");
+  r.drawsOn = null;
+  const runtime = r.runtime;
+  if (!runtime) return;
+  const { element, savedVisibility, savedTranslate } = runtime;
+  element.style.visibility = savedVisibility;
+  runtime.putMarkBack?.();
+  element.style.setProperty("translate", savedTranslate || "");
+  try {
+    runtime.gsap.set(runtime.element, {
+      clearProps: "x,y,scale,scaleX,scaleY,rotation,rotationX,rotationY,opacity,z",
+    });
+  } catch {
+    /* runtime gone */
+  }
+  if (r.cssVarOffset.x || r.cssVarOffset.y) {
+    element.style.setProperty("--hf-studio-offset-x", `${r.cssVarOffset.x}px`);
+    element.style.setProperty("--hf-studio-offset-y", `${r.cssVarOffset.y}px`);
+  }
+  r.runtime = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -259,15 +320,25 @@ export function useGestureRecording() {
   useEffect(() => {
     const r = refs.current;
     return () => {
+      isRecordingRef.current = false;
+      releaseRuntimePreview(r);
       r.cleanup?.();
       r.cleanup = null;
-      isRecordingRef.current = false;
     };
   }, []);
 
   const startRecording = useCallback(
-    (element: HTMLElement, iframeEl: HTMLIFrameElement, elementEndTime?: number) => {
-      if (isRecordingRef.current) return;
+    (
+      element: HTMLElement,
+      iframeEl: HTMLIFrameElement,
+      elementEndTime?: number,
+      sealedBase?: EditingGestureBase | null,
+    ): boolean => {
+      if (isRecordingRef.current) return true;
+      const sealed = previewFrameOpaque(iframeEl);
+      const gsap = sealed ? (sealedBase ? baseReader(sealedBase) : null) : getIframeGsap(iframeEl);
+      const scale = computeIframeScale(iframeEl);
+      if (scale === null || (sealed && !gsap)) return false;
       isRecordingRef.current = true;
 
       const r = refs.current;
@@ -280,7 +351,7 @@ export function useGestureRecording() {
       setRecordingDuration(0);
 
       // --- Phase 1: Read base position from GSAP + CSS vars ---
-      const base = readBasePosition(element, iframeEl);
+      const base = readBasePosition(element, gsap);
       r.cssVarOffset = { x: base.cssOffX, y: base.cssOffY };
       r.accumulated = { opacity: base.baseOpacity, scale: base.baseScale, z: 0 };
       r.basePosition = { x: base.baseX, y: base.baseY };
@@ -288,17 +359,25 @@ export function useGestureRecording() {
       // --- Phase 2: iframe → studio scale, measured BEFORE clearing the path offset ---
       // The pointer deltas in the RAF loop are in studio-viewport pixels; divide by
       // this scale to convert them to the iframe's composition pixels.
-      r.scale = computeIframeScale(iframeEl);
+      r.scale = scale;
 
-      // Now clear the optimistic path offset (already folded into baseX/baseY).
-      if (base.cssOffX || base.cssOffY) {
+      // --- Phase 3: Connect to the iframe GSAP runtime ---
+      const { currentTime, duration } = usePlayerStore.getState();
+      const recordingEnd = Math.min(elementEndTime ?? Infinity, duration);
+      r.runtime = connectGsapRuntime(element, iframeEl, recordingEnd);
+      r.drawsOn = sealed ? element : null;
+      r.drawsProps = !!sealedBase?.drawsProps;
+      r.playhead = sealed ? { start: currentTime, end: recordingEnd } : null;
+      const seekable = r.runtime
+        ? { start: r.runtime.startTime, end: r.runtime.maxSeekTime }
+        : r.playhead;
+      r.lastTime = seekable ? Math.max(0, seekable.end - seekable.start) : Infinity;
+      // Clear the optimistic path offset only while a live runtime owns the
+      // preview. releaseRuntimePreview restores it on every exit path.
+      if (r.runtime && (base.cssOffX || base.cssOffY)) {
         element.style.setProperty("--hf-studio-offset-x", "0px");
         element.style.setProperty("--hf-studio-offset-y", "0px");
       }
-
-      // --- Phase 3: Connect to the iframe GSAP runtime ---
-      const selector = element.id ? `#${element.id}` : null;
-      r.runtime = connectGsapRuntime(element, iframeEl, selector, elementEndTime);
 
       // --- Phase 5: Attach event listeners ---
       const handlePointerMove = (e: PointerEvent) => {
@@ -346,7 +425,7 @@ export function useGestureRecording() {
       const tick = () => {
         if (!isRecordingRef.current) return;
         const now = performance.now();
-        const time = (now - startMs) / 1000;
+        const time = Math.min((now - startMs) / 1000, r.lastTime);
 
         const scale = r.scale || 1;
         const dx = (r.pointer.x - r.startPointer.x) / scale;
@@ -378,8 +457,16 @@ export function useGestureRecording() {
           } catch {
             // Preview failed — disable it for the rest of the gesture (recording
             // continues). `r.runtime` is nulled so we don't retry on every frame.
-            r.runtime = null;
+            releaseRuntimePreview(r);
           }
+        } else if (r.playhead) {
+          drawSealedSample(r, Math.min(r.playhead.start + time, r.playhead.end), properties);
+        }
+        if (r.drawsOn && !r.drawsProps && ("x" in properties || "y" in properties)) {
+          const { x = r.basePosition.x, y = r.basePosition.y } = properties;
+          drawPreviewDraft(r.drawsOn, {
+            translate: { x: x - r.basePosition.x, y: y - r.basePosition.y },
+          });
         }
 
         recordSample(r, time, properties);
@@ -399,6 +486,7 @@ export function useGestureRecording() {
         document.removeEventListener("keyup", handleKeyChange);
         document.removeEventListener("pointermove", captureStart);
       };
+      return true;
     },
     [], // No deps — uses refs only for all mutable state
   );
@@ -407,31 +495,7 @@ export function useGestureRecording() {
     if (!isRecordingRef.current) return [];
     isRecordingRef.current = false;
     const r = refs.current;
-    if (r.runtime) {
-      const { element: el, savedVisibility, savedTranslate } = r.runtime;
-      el.style.visibility = savedVisibility;
-      el.style.setProperty("translate", savedTranslate || "");
-      // Drop the gesture's inline gsap transform before re-applying the path
-      // offset below, so the two don't briefly stack (the recorded keyframes
-      // already encode the full position, offset included). On commit the
-      // re-seek lands on the gesture's first keyframe; on cancel this leaves the
-      // element at its pre-recording position.
-      try {
-        r.runtime.set(r.runtime.selector, {
-          clearProps: "x,y,scale,scaleX,scaleY,rotation,rotationX,rotationY,opacity,z",
-        });
-      } catch {
-        /* runtime gone */
-      }
-    }
-    if (r.cssVarOffset.x || r.cssVarOffset.y) {
-      const el = r.runtime?.element;
-      if (el) {
-        el.style.setProperty("--hf-studio-offset-x", `${r.cssVarOffset.x}px`);
-        el.style.setProperty("--hf-studio-offset-y", `${r.cssVarOffset.y}px`);
-      }
-    }
-    r.runtime = null;
+    releaseRuntimePreview(r);
     r.cleanup?.();
     r.cleanup = null;
     const frozen = r.samples.slice();
